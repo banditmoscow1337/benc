@@ -10,4 +10,7 @@ module github.com/banditmoscow1337/benc
 
 go 1.27.2
 
-require golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e
+require (
+	github.com/banditmoscow1337/astgen v0.1.0
+	golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e
+)

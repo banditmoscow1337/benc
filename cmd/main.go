@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 
+	"github.com/banditmoscow1337/astgen"
 	"github.com/banditmoscow1337/benc/cmd/generator/c"
+	"github.com/banditmoscow1337/benc/cmd/generator/common"
 	"github.com/banditmoscow1337/benc/cmd/generator/cpp"
 	"github.com/banditmoscow1337/benc/cmd/generator/csharp"
 	"github.com/banditmoscow1337/benc/cmd/generator/golang"
@@ -20,8 +21,6 @@ import (
 	"github.com/banditmoscow1337/benc/cmd/generator/scala"
 	"github.com/banditmoscow1337/benc/cmd/generator/swift"
 	"github.com/banditmoscow1337/benc/cmd/generator/typescript"
-
-	"github.com/banditmoscow1337/benc/cmd/generator/common"
 )
 
 const version = "2.0.0"
@@ -44,116 +43,63 @@ func main() {
 	if len(args) != 1 {
 		log.Fatal("Usage: benc -lang=go,js,ts,py,rs,java,kt,cs,swift,scala,c,cpp <input_file.go|.c|.h|.cpp|.hpp|.js|.ts|.py|.rs|.java|.kt|.cs|.swift|.scala>")
 	}
-	langs := strings.Split(*langFlag, ",")
-	for i, lang := range langs {
-		langs[i] = strings.TrimSpace(lang)
-		switch langs[i] {
-		case "go", "js", "ts", "py", "rs", "java", "kt", "cs", "swift", "scala", "c", "cpp":
-		default:
-			log.Fatalf("unknown generator %q (available: go, js, ts, py, rs, java, kt, cs, swift, scala, c, cpp)", lang)
-		}
-	}
-	switch filepath.Ext(args[0]) {
-	case ".go", ".c", ".h", ".cpp", ".hpp", ".js", ".ts", ".py", ".rs", ".java", ".kt", ".cs", ".swift", ".scala":
-	default:
-		log.Fatalf("unsupported input extension %q", filepath.Ext(args[0]))
-	}
 	if _, err := os.Stat(args[0]); err != nil {
 		log.Fatal(err)
 	}
 
-	ctx := common.NewContext(args[0])
-
-	// Detect Input Type
-	if strings.HasSuffix(ctx.InputFile, ".scala") {
-		if err := scala.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else if strings.HasSuffix(ctx.InputFile, ".swift") {
-		if err := swift.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else if strings.HasSuffix(ctx.InputFile, ".cs") {
-		if err := csharp.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else if strings.HasSuffix(ctx.InputFile, ".kt") {
-		if err := kotlin.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else if strings.HasSuffix(ctx.InputFile, ".java") {
-		if err := java.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else if strings.HasSuffix(ctx.InputFile, ".rs") {
-		if err := rust.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else if strings.HasSuffix(ctx.InputFile, ".py") {
-		if err := python.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else if strings.HasSuffix(ctx.InputFile, ".ts") {
-		if err := typescript.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else if strings.HasSuffix(ctx.InputFile, ".js") {
-		if err := javascript.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else if strings.HasSuffix(ctx.InputFile, ".cpp") || strings.HasSuffix(ctx.InputFile, ".hpp") {
-		if err := cpp.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else if strings.HasSuffix(ctx.InputFile, ".c") || strings.HasSuffix(ctx.InputFile, ".h") {
-		if err := c.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	} else {
-		if err := golang.Parse(ctx); err != nil {
-			log.Fatal(err)
-		}
-	}
-
-	if err := ctx.Validate(); err != nil {
-		log.Fatal(err)
-	}
-
-	for _, lang := range langs {
-		var generator common.Generator
+	var generators []astgen.Generator
+	for _, raw := range strings.Split(*langFlag, ",") {
+		lang := strings.TrimSpace(raw)
 		switch lang {
 		case "go":
-			generator = golang.New(ctx)
+			generators = append(generators, golang.Generator())
 		case "js":
-			generator = javascript.New(ctx)
+			generators = append(generators, common.AdaptGenerator("js", func(ctx *common.Context) common.Generator { return javascript.New(ctx) }))
 		case "ts":
-			generator = typescript.New(ctx)
+			generators = append(generators, common.AdaptGenerator("ts", typescript.New))
 		case "py":
-			generator = python.New(ctx)
+			generators = append(generators, common.AdaptGenerator("py", python.New))
 		case "rs":
-			generator = rust.New(ctx)
+			generators = append(generators, common.AdaptGenerator("rs", rust.New))
 		case "java":
-			generator = java.New(ctx)
+			generators = append(generators, common.AdaptGenerator("java", java.New))
 		case "kt":
-			generator = kotlin.New(ctx)
+			generators = append(generators, common.AdaptGenerator("kt", kotlin.New))
 		case "cs":
-			generator = csharp.New(ctx)
+			generators = append(generators, common.AdaptGenerator("cs", csharp.New))
 		case "swift":
-			generator = swift.New(ctx)
+			generators = append(generators, common.AdaptGenerator("swift", swift.New))
 		case "scala":
-			generator = scala.New(ctx)
+			generators = append(generators, common.AdaptGenerator("scala", scala.New))
 		case "c":
-			generator = c.New(ctx)
+			generators = append(generators, common.AdaptGenerator("c", func(ctx *common.Context) common.Generator { return c.New(ctx) }))
 		case "cpp":
-			generator = cpp.New(ctx)
+			generators = append(generators, common.AdaptGenerator("cpp", cpp.New))
+		default:
+			log.Fatalf("unknown generator %q (available: go, js, ts, py, rs, java, kt, cs, swift, scala, c, cpp)", lang)
 		}
+	}
 
-		if err := generator.Generate(); err != nil {
-			log.Fatalf("%s generation failed: %v", lang, err)
-		}
+	pipeline := astgen.Pipeline{
+		Parsers: []astgen.Parser{
+			astgen.GoParser{},
+			common.AdaptParser([]string{".c", ".h"}, c.Parse),
+			common.AdaptParser([]string{".cpp", ".hpp"}, cpp.Parse),
+			common.AdaptParser([]string{".js"}, javascript.Parse),
+			common.AdaptParser([]string{".ts"}, typescript.Parse),
+			common.AdaptParser([]string{".py"}, python.Parse),
+			common.AdaptParser([]string{".rs"}, rust.Parse),
+			common.AdaptParser([]string{".java"}, java.Parse),
+			common.AdaptParser([]string{".kt"}, kotlin.Parse),
+			common.AdaptParser([]string{".cs"}, csharp.Parse),
+			common.AdaptParser([]string{".swift"}, swift.Parse),
+			common.AdaptParser([]string{".scala"}, scala.Parse),
+		},
+		Generators: generators,
+		WithTests:  true,
+	}
 
-		if err := generator.Tests(); err != nil {
-			log.Fatalf("%s generation test failed: %v", lang, err)
-		}
+	if err := pipeline.Run(args[0]); err != nil {
+		log.Fatal(err)
 	}
 }
