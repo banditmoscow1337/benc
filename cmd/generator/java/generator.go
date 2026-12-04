@@ -142,7 +142,7 @@ func (g *generator) javaType(e ast.Expr) string {
 			return "Boolean"
 		case "int", "int64":
 			return "Long"
-		case "uint", "uint64":
+		case "uint", "uintptr", "uint64":
 			return "BigInteger"
 		case "int8":
 			return "Byte"
@@ -181,7 +181,7 @@ func (g *generator) defaultExpr(e ast.Expr) string {
 			return `""`
 		case "bool":
 			return "false"
-		case "uint", "uint64":
+		case "uint", "uintptr", "uint64":
 			return "BigInteger.ZERO"
 		case "int", "int64", "uint32":
 			return "0L"
@@ -234,7 +234,7 @@ func (g *generator) sizeExpr(e ast.Expr, v string) string {
 		if _, ok := g.TypeSpecs[t.Name]; ok {
 			return v + ".size()"
 		}
-		if t.Name == "uint" {
+		if t.Name == "uint" || t.Name == "uintptr" {
 			return fmt.Sprintf("Bstd.sizeUint(%s.bits(%s))", g.support, v)
 		}
 		if t.Name == "string" || t.Name == "int" {
@@ -268,7 +268,7 @@ func (g *generator) writeExpr(e ast.Expr, n, b, v string) string {
 			return fmt.Sprintf("%s.marshal(%s, %s)", v, n, b)
 		}
 		switch t.Name {
-		case "uint":
+		case "uint", "uintptr":
 			return fmt.Sprintf("Bstd.marshalUint(%s, %s, %s.bits(%s))", n, b, g.support, v)
 		case "uint64":
 			return fmt.Sprintf("Bstd.marshalUint64(%s, %s, %s.bits(%s))", n, b, g.support, v)
@@ -315,7 +315,7 @@ func (g *generator) readExpr(e ast.Expr, n, b string) string {
 			return fmt.Sprintf("%s.u32(%s, %s)", g.support, n, b)
 		case "uint64":
 			return fmt.Sprintf("%s.u64(%s, %s)", g.support, n, b)
-		case "uint":
+		case "uint", "uintptr":
 			return fmt.Sprintf("%s.uintVar(%s, %s)", g.support, n, b)
 		}
 		return fmt.Sprintf("Bstd.unmarshal%s(%s, %s)", g.primitive(t), n, b)

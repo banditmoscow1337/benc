@@ -103,7 +103,7 @@ func isByte(e ast.Expr) bool {
 func (g *generator) typ(e ast.Expr) string {
 	switch t := e.(type) {
 	case *ast.Ident:
-		m := map[string]string{"string": "String", "bool": "Bool", "int": "Int64", "uint": "UInt64", "byte": "UInt8", "rune": "Int32", "int8": "Int8", "uint8": "UInt8", "int16": "Int16", "uint16": "UInt16", "int32": "Int32", "uint32": "UInt32", "int64": "Int64", "uint64": "UInt64", "float32": "Float", "float64": "Double"}
+		m := map[string]string{"string": "String", "bool": "Bool", "int": "Int64", "uint": "UInt64", "uintptr": "UInt64", "byte": "UInt8", "rune": "Int32", "int8": "Int8", "uint8": "UInt8", "int16": "Int16", "uint16": "UInt16", "int32": "Int32", "uint32": "UInt32", "int64": "Int64", "uint64": "UInt64", "float32": "Float", "float64": "Double"}
 		if v, ok := m[t.Name]; ok {
 			return v
 		}
@@ -127,7 +127,7 @@ func (g *generator) def(e ast.Expr) string {
 			return `""`
 		case "bool":
 			return "false"
-		case "float32", "float64", "int", "uint", "byte", "rune", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
+		case "float32", "float64", "int", "uint", "uintptr", "byte", "rune", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
 			return "0"
 		default:
 			return t.Name + "()"
@@ -154,7 +154,7 @@ func method(s string) string {
 		return "Int32"
 	case "int":
 		return "Int"
-	case "uint":
+	case "uint", "uintptr":
 		return "UInt"
 	case "float32":
 		return "Float32"
@@ -173,7 +173,7 @@ func (g *generator) size(e ast.Expr, v string) string {
 		if _, ok := g.TypeSpecs[t.Name]; ok {
 			return v + ".size()"
 		}
-		if t.Name == "int" || t.Name == "uint" || t.Name == "string" {
+		if t.Name == "int" || t.Name == "uint" || t.Name == "uintptr" || t.Name == "string" {
 			return "Bstd.size" + method(t.Name) + "(" + v + ")"
 		}
 		return "Bstd.size" + method(t.Name) + "()"

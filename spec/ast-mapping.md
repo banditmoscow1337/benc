@@ -9,7 +9,7 @@ Validation happens on the AST before any generated file is written.
 
 Named structs with ordered, exported fields and defined named maps are
 supported. Field types can be bool, string, signed/unsigned integers of
-8/16/32/64 bits, float32/64, `int`, `uint`, `byte`, `rune`, `time.Time`,
+8/16/32/64 bits, float32/64, `int`, `uint`, `uintptr`, `byte`, `rune`, `time.Time`,
 other named structs/maps, pointers, slices, fixed arrays with a positive
 integer literal length, and maps. Map keys must be scalar primitives other
 than floating-point values; pointers, collections, time and named structs
@@ -22,7 +22,9 @@ Empty structs, unknown/imported types (except `time.Time`), type aliases declare
 types, interfaces, functions and channels produce an error with a type/field
 name and source position. `//benc:ignore` on a Go field explicitly excludes
 it; JavaScript's `// benc:ignore` excludes a constructor assignment.
-Omission is never an automatic fallback for an unsupported field.
+Omission is not an automatic fallback by default; pass `-ignore-unsupported`
+(or `common.Options{IgnoreUnsupported: true}` / `golang.GeneratorWithOptions`)
+to explicitly skip unsupported, embedded, or unexported fields during generation.
 
 `int` and `uint` use architecture-width varints. C represents them as
 `intptr_t`/`uintptr_t`, C++ likewise, and JavaScript uses BigInt. Use

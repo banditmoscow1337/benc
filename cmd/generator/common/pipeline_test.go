@@ -2,6 +2,7 @@ package common_test
 
 import (
 	"fmt"
+	"github.com/banditmoscow1337/astgen"
 	"github.com/banditmoscow1337/benc/cmd/generator/c"
 	"github.com/banditmoscow1337/benc/cmd/generator/common"
 	"github.com/banditmoscow1337/benc/cmd/generator/cpp"
@@ -111,6 +112,9 @@ func canonical(ctx *common.Context, e ast.Expr) string {
 		}
 		if x.Name == "rune" {
 			return "int32"
+		}
+		if x.Name == "uintptr" {
+			return "uint"
 		}
 		return x.Name
 	case *ast.ArrayType:
@@ -505,4 +509,149 @@ func TestNewSourceParsersRejectUnknownField(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUintptrSupport(t *testing.T) {
+	const src = `package models
+
+type PtrModel struct {
+	Single    uintptr
+	Ptr       *uintptr
+	Slice     []uintptr
+	Fixed     [4]uintptr
+	MapVal    map[string]uintptr
+	MapKey    map[uintptr]int32
+	MapSlice  map[string][]uintptr
+}
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ptr.go")
+	write(t, path, src)
+	ctx := parse(t, path)
+	generate(t, ctx)
+
+	goFile, err := os.ReadFile(filepath.Join(dir, "ptr_benc.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"bstd.SizeUintptr", "bstd.MarshalUintptr", "bstd.UnmarshalUintptr"} {
+		if !strings.Contains(string(goFile), want) {
+			t.Fatalf("generated Go file missing %q", want)
+		}
+	}
+
+	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goTool := filepath.Join(runtime.GOROOT(), "bin", "go")
+	if _, err := os.Stat(goTool); err != nil {
+		return
+	}
+	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc v0.0.0\nreplace github.com/banditmoscow1337/benc => %s\n", root))
+	goDir := filepath.Join(dir, "gopkg")
+	if err := os.Mkdir(goDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"ptr.go", "ptr_benc.go", "ptr_benc_test.go"} {
+		data, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goDir, file), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(t, dir, goTool, "test", "-mod=mod", "./gopkg")
+}
+
+func TestIgnoreUnsupportedFields(t *testing.T) {
+	const src = `package models
+
+type TestStruct struct {
+	ID                     string
+	UintPtrVal             uintptr
+	Complex64Val           complex64
+	Complex128Val          complex128
+	ErrorVal               error
+	InterfaceVal           interface{}
+	EmptyStructVal         struct{}
+	StructVal              Coords
+	PointerVal             *int
+	ArrayVal               [5]int
+	UintPtrValSlice        []uintptr
+	Complex64ValSlice      []complex64
+	Int8ValMap             map[float64]int8
+	UintPtrValMap          map[string]uintptr
+	UintPtrValMapSlice     map[string][]uintptr
+	InterfaceValMapSlice   map[string][]interface{}
+	unexported             int
+}
+
+type Coords struct {
+	X, Y, Z float64
+}
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "testStruct.go")
+	write(t, path, src)
+
+	// Default strict mode must still reject unsupported fields.
+	strictCtx := common.NewContext(path)
+	if err := golang.Parse(strictCtx); err != nil {
+		t.Fatal(err)
+	}
+	if err := strictCtx.Validate(); err == nil {
+		t.Fatal("strict Validate() accepted unsupported fields")
+	}
+
+	// Pipeline with IgnoreUnsupported enabled must succeed and skip unsupported fields.
+	pipeline := astgen.Pipeline{
+		Parsers:    []astgen.Parser{astgen.GoParser{}},
+		Generators: []astgen.Generator{golang.GeneratorWithOptions(common.Options{IgnoreUnsupported: true})},
+		WithTests:  true,
+	}
+	if err := pipeline.Run(path); err != nil {
+		t.Fatalf("pipeline with IgnoreUnsupported failed: %v", err)
+	}
+
+	goFile, err := os.ReadFile(filepath.Join(dir, "testStruct_benc.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(goFile)
+	for _, want := range []string{"v.ID", "v.UintPtrVal", "v.UintPtrValSlice", "v.UintPtrValMap", "v.UintPtrValMapSlice", "v.StructVal", "v.PointerVal", "v.ArrayVal"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("generated Go file missing supported field %q", want)
+		}
+	}
+	for _, unwanted := range []string{"Complex64Val", "Complex128Val", "ErrorVal", "InterfaceVal", "EmptyStructVal", "Int8ValMap", "unexported"} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("generated Go file should have skipped unsupported field %q", unwanted)
+		}
+	}
+
+	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goTool := filepath.Join(runtime.GOROOT(), "bin", "go")
+	if _, err := os.Stat(goTool); err != nil {
+		return
+	}
+	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc v0.0.0\nreplace github.com/banditmoscow1337/benc => %s\n", root))
+	goDir := filepath.Join(dir, "gopkg")
+	if err := os.Mkdir(goDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"testStruct.go", "testStruct_benc.go", "testStruct_benc_test.go"} {
+		data, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goDir, file), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(t, dir, goTool, "test", "-mod=mod", "./gopkg")
 }

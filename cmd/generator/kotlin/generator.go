@@ -99,7 +99,7 @@ func (g *generator) Tests() error {
 func (g *generator) typ(e ast.Expr) string {
 	switch t := e.(type) {
 	case *ast.Ident:
-		m := map[string]string{"string": "String", "bool": "Boolean", "int": "Long", "uint": "ULong", "byte": "UByte", "rune": "Int", "int8": "Byte", "uint8": "UByte", "int16": "Short", "uint16": "UShort", "int32": "Int", "uint32": "UInt", "int64": "Long", "uint64": "ULong", "float32": "Float", "float64": "Double"}
+		m := map[string]string{"string": "String", "bool": "Boolean", "int": "Long", "uint": "ULong", "uintptr": "ULong", "byte": "UByte", "rune": "Int", "int8": "Byte", "uint8": "UByte", "int16": "Short", "uint16": "UShort", "int32": "Int", "uint32": "UInt", "int64": "Long", "uint64": "ULong", "float32": "Float", "float64": "Double"}
 		if v, ok := m[t.Name]; ok {
 			return v
 		}
@@ -144,7 +144,7 @@ func (g *generator) def(e ast.Expr) string {
 			return "0u"
 		case "int", "int64":
 			return "0L"
-		case "uint", "uint64":
+		case "uint", "uintptr", "uint64":
 			return "0uL"
 		case "float32":
 			return "0f"
@@ -186,7 +186,7 @@ func kotlinMethod(s string) string {
 	if s == "int" {
 		return "LongAsVarint"
 	}
-	if s == "uint" {
+	if s == "uint" || s == "uintptr" {
 		return "ULongAsVarint"
 	}
 	if strings.HasPrefix(s, "uint") {
@@ -200,7 +200,7 @@ func (g *generator) size(e ast.Expr, v string) string {
 		if _, ok := g.TypeSpecs[t.Name]; ok {
 			return v + ".size()"
 		}
-		if t.Name == "string" || t.Name == "int" || t.Name == "uint" {
+		if t.Name == "string" || t.Name == "int" || t.Name == "uint" || t.Name == "uintptr" {
 			return "Bstd.size" + kotlinMethod(t.Name) + "(" + v + ")"
 		}
 		return "Bstd.size" + kotlinMethod(t.Name) + "()"

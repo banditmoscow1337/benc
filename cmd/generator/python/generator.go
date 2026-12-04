@@ -95,7 +95,7 @@ func (g *generator) pyType(e ast.Expr) string {
 			return "str"
 		case "bool":
 			return "bool"
-		case "byte", "rune", "int", "uint", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
+		case "byte", "rune", "int", "uint", "uintptr", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
 			return "int"
 		case "float32", "float64":
 			return "float"
@@ -126,7 +126,7 @@ func (g *generator) defaultExpr(e ast.Expr) string {
 			return "False"
 		case "float32", "float64":
 			return "0.0"
-		case "byte", "rune", "int", "uint", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
+		case "byte", "rune", "int", "uint", "uintptr", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
 			return "0"
 		default:
 			return "field(default_factory=" + t.Name + ")"
@@ -170,6 +170,8 @@ func pyName(name string) string {
 		return "byte"
 	case "rune":
 		return "int32"
+	case "uintptr":
+		return "uint"
 	default:
 		return name
 	}

@@ -53,7 +53,7 @@ func (g *generator) tsType(e ast.Expr) string {
 			return "string"
 		case "bool":
 			return "boolean"
-		case "int", "uint", "int64", "uint64":
+		case "int", "uint", "uintptr", "int64", "uint64":
 			return "bigint"
 		case "byte", "rune", "int8", "uint8", "int16", "uint16", "int32", "uint32", "float32", "float64":
 			return "number"

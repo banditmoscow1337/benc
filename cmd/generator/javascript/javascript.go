@@ -164,7 +164,7 @@ func (g *generator) getJSDefaultValue(expr ast.Expr) string {
 			return `""`
 		case "int8", "int16", "int32", "uint8", "uint16", "uint32", "byte", "float32", "float64":
 			return "0"
-		case "int", "uint", "int64", "uint64":
+		case "int", "uint", "uintptr", "int64", "uint64":
 			return "0n" // BigInt
 		case "rune":
 			return "0"
@@ -211,6 +211,9 @@ func (g *generator) getJSSizeExpr(expr ast.Expr, accessor string) string {
 		}
 		if t.Name == "rune" {
 			fn = "sizeInt32"
+		}
+		if t.Name == "uintptr" {
+			fn = "sizeUint"
 		}
 		// Fix casing for std.js
 		fn = "bstd." + fn
@@ -261,6 +264,9 @@ func (g *generator) getJSMarshalExpr(expr ast.Expr, n, b, accessor string) strin
 		if t.Name == "rune" {
 			fn = "marshalInt32"
 		}
+		if t.Name == "uintptr" {
+			fn = "marshalUint"
+		}
 		return fmt.Sprintf("bstd.%s(%s, %s, %s)", fn, n, b, accessor)
 	case *ast.StarExpr:
 		eltMarshal := fmt.Sprintf("(n, b, v) => %s", g.getJSMarshalExpr(t.X, "n", "b", "v"))
@@ -305,6 +311,9 @@ func (g *generator) getJSUnmarshalExpr(expr ast.Expr, n, b, target string) strin
 		}
 		if t.Name == "rune" {
 			fn = "unmarshalInt32"
+		}
+		if t.Name == "uintptr" {
+			fn = "unmarshalUint"
 		}
 		return fmt.Sprintf("[%s, v] = bstd.%s(%s, %s);\n\t\t%s = v;", n, fn, n, b, target)
 	case *ast.StarExpr:

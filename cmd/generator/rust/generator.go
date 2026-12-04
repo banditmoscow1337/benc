@@ -92,7 +92,7 @@ func (g *generator) rustType(e ast.Expr) string {
 			return "bool"
 		case "int":
 			return "isize"
-		case "uint":
+		case "uint", "uintptr":
 			return "usize"
 		case "byte":
 			return "u8"
@@ -127,7 +127,7 @@ func (g *generator) defaultExpr(e ast.Expr) string {
 			return "false"
 		case "float32", "float64":
 			return "0.0"
-		case "byte", "rune", "int", "uint", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
+		case "byte", "rune", "int", "uint", "uintptr", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
 			return "0"
 		default:
 			return t.Name + "::default()"
@@ -154,7 +154,7 @@ func (g *generator) rustName(name string) string {
 		return "i32"
 	case "int":
 		return "isize"
-	case "uint":
+	case "uint", "uintptr":
 		return "usize"
 	case "string":
 		return "string"
@@ -168,7 +168,7 @@ func (g *generator) sizeExpr(e ast.Expr, v string) string {
 		if _, ok := g.TypeSpecs[t.Name]; ok {
 			return "(" + v + ").size()"
 		}
-		if t.Name == "int" || t.Name == "uint" {
+		if t.Name == "int" || t.Name == "uint" || t.Name == "uintptr" {
 			return fmt.Sprintf("benc::size_%s(*%s)", g.rustName(t.Name), v)
 		}
 		if t.Name == "string" {

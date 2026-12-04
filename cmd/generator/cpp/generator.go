@@ -160,7 +160,7 @@ func (g *generator) toCppType(expr ast.Expr) string {
 			return "int32_t"
 		case "int64":
 			return "int64_t"
-		case "uint":
+		case "uint", "uintptr":
 			return "uintptr_t"
 		case "uint8", "byte":
 			return "uint8_t"
@@ -215,7 +215,7 @@ func (g *generator) getSizeExpr(expr ast.Expr, val string) string {
 		switch t.Name {
 		case "int":
 			return fmt.Sprintf("bstd::size_intptr(%s)", val)
-		case "uint":
+		case "uint", "uintptr":
 			return fmt.Sprintf("bstd::size_uintptr(%s)", val)
 		case "string":
 			return fmt.Sprintf("bstd::size_string(%s)", val)
@@ -273,7 +273,7 @@ func (g *generator) getMarshalExpr(expr ast.Expr, n, buf, val string) string {
 			return fmt.Sprintf("bstd::marshal_int32(%s, %s, %s)", buf, n, val)
 		case "int":
 			return fmt.Sprintf("bstd::marshal_intptr(%s, %s, %s)", buf, n, val)
-		case "uint":
+		case "uint", "uintptr":
 			return fmt.Sprintf("bstd::marshal_uintptr(%s, %s, %s)", buf, n, val)
 		case "byte":
 			return fmt.Sprintf("bstd::marshal_uint8(%s, %s, %s)", buf, n, val)
@@ -324,7 +324,7 @@ func (g *generator) getUnmarshalExpr(expr ast.Expr, n, buf string) string {
 			return fmt.Sprintf("bstd::unmarshal_int32(%s, %s)", buf, n)
 		case "int":
 			return fmt.Sprintf("bstd::unmarshal_intptr(%s, %s)", buf, n)
-		case "uint":
+		case "uint", "uintptr":
 			return fmt.Sprintf("bstd::unmarshal_uintptr(%s, %s)", buf, n)
 		case "byte":
 			return fmt.Sprintf("bstd::unmarshal_uint8(%s, %s)", buf, n)

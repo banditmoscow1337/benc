@@ -15,42 +15,56 @@ import (
 // It can be composed directly inside an astgen.Pipeline alongside other Go
 // generators such as ggdb.
 func Spec() goemit.GoSpec {
-	return &goSpec{}
+	return SpecWithOptions(common.Options{})
+}
+
+// SpecWithOptions returns the goemit.GoSpec implementation configured with opts.
+func SpecWithOptions(opts common.Options) goemit.GoSpec {
+	return &goSpec{opts: opts}
 }
 
 // Generator returns benc's Go generator as an astgen.Generator (also implementing
 // astgen.TestGenerator).
 func Generator() astgen.Generator {
-	return goemit.New(Spec())
+	return GeneratorWithOptions(common.Options{})
+}
+
+// GeneratorWithOptions returns benc's Go generator configured with opts.
+func GeneratorWithOptions(opts common.Options) astgen.Generator {
+	return goemit.New(SpecWithOptions(opts))
 }
 
 // New returns a legacy common.Generator bound to ctx for backwards compatibility
 // with existing callers and conformance tests.
 func New(ctx *common.Context) common.Generator {
-	return &legacyGenerator{ctx: ctx, gen: Generator()}
+	return &legacyGenerator{ctx: ctx}
 }
 
 type legacyGenerator struct {
 	ctx *common.Context
-	gen astgen.Generator
+}
+
+func (l *legacyGenerator) generator() astgen.Generator {
+	return GeneratorWithOptions(common.Options{IgnoreUnsupported: l.ctx.IgnoreUnsupported})
 }
 
 func (l *legacyGenerator) Generate() error {
-	if err := l.gen.Validate(l.ctx.Context); err != nil {
+	gen := l.generator()
+	if err := gen.Validate(l.ctx.Context); err != nil {
 		return err
 	}
 	if l.ctx.Output != nil {
-		return l.gen.Generate(l.ctx.Context, l.ctx.Output)
+		return gen.Generate(l.ctx.Context, l.ctx.Output)
 	}
 	out := astgen.NewOutput()
-	if err := l.gen.Generate(l.ctx.Context, out); err != nil {
+	if err := gen.Generate(l.ctx.Context, out); err != nil {
 		return err
 	}
 	return out.Flush(l.ctx.OutputDir)
 }
 
 func (l *legacyGenerator) Tests() error {
-	tg := l.gen.(astgen.TestGenerator)
+	tg := l.generator().(astgen.TestGenerator)
 	if l.ctx.Output != nil {
 		return tg.GenerateTests(l.ctx.Context, l.ctx.Output)
 	}
@@ -61,17 +75,19 @@ func (l *legacyGenerator) Tests() error {
 	return out.Flush(l.ctx.OutputDir)
 }
 
-type goSpec struct{}
+type goSpec struct {
+	opts common.Options
+}
 
 func (*goSpec) Name() string   { return "benc" }
 func (*goSpec) Suffix() string { return "benc" }
 
-func (*goSpec) Validate(ctx *astgen.Context) error {
-	return common.WrapContext(ctx, nil).Validate()
+func (s *goSpec) Validate(ctx *astgen.Context) error {
+	return common.WrapContextWithOptions(ctx, nil, s.opts).Validate()
 }
 
-func (*goSpec) Imports(ctx *astgen.Context) []goemit.Import {
-	g := &emitter{Context: common.WrapContext(ctx, nil)}
+func (s *goSpec) Imports(ctx *astgen.Context) []goemit.Import {
+	g := &emitter{Context: common.WrapContextWithOptions(ctx, nil, s.opts)}
 	var imports []goemit.Import
 	if g.usesTimeType() {
 		imports = append(imports, goemit.Import{Path: "time"})
@@ -80,19 +96,16 @@ func (*goSpec) Imports(ctx *astgen.Context) []goemit.Import {
 	return imports
 }
 
-func (*goSpec) GenerateBody(ctx *astgen.Context, w *goemit.Writer) error {
-	g := &emitter{Context: common.WrapContext(ctx, nil), w: w}
+func (s *goSpec) GenerateBody(ctx *astgen.Context, w *goemit.Writer) error {
+	g := &emitter{Context: common.WrapContextWithOptions(ctx, nil, s.opts), w: w}
 	if g.usesTimeType() {
 		g.printf("var _ time.Time\n\n")
 	}
 	if filepath.Ext(g.InputFile) != ".go" {
 		for _, ts := range g.Types {
-			if st, ok := ts.Type.(*ast.StructType); ok {
+			if _, ok := ts.Type.(*ast.StructType); ok {
 				g.printf("type %s struct {\n", ts.Name.Name)
-				for _, f := range st.Fields.List {
-					if g.ShouldIgnoreField(f) {
-						continue
-					}
+				for _, f := range g.GetSupportedFields(ts) {
 					for _, n := range f.Names {
 						g.printf("%s %s\n", n.Name, g.ExprToString(f.Type))
 					}
@@ -121,8 +134,8 @@ func (*goSpec) TestImports(*astgen.Context) []goemit.Import {
 	}
 }
 
-func (*goSpec) GenerateGeneralTest(ctx *astgen.Context, w *goemit.Writer) error {
-	g := &emitter{Context: common.WrapContext(ctx, nil), w: w}
+func (s *goSpec) GenerateGeneralTest(ctx *astgen.Context, w *goemit.Writer) error {
+	g := &emitter{Context: common.WrapContextWithOptions(ctx, nil, s.opts), w: w}
 	for _, ts := range g.Types {
 		g.generateGoTestGenerator(ts)
 		g.generateGoTestComparer(ts)
@@ -228,11 +241,11 @@ func (g *emitter) generateGoTestGenerator(ts *ast.TypeSpec) {
 	name := ts.Name.Name
 	g.printf("func Generate%s(r *rand.Rand, depth int) %s {\n", name, name)
 	g.printf("\tif depth <= 0 { return *new(%s) }\n", name)
-	switch t := ts.Type.(type) {
+	switch ts.Type.(type) {
 	case *ast.StructType:
 		g.printf("\treturn %s{\n", name)
-		for _, field := range t.Fields.List {
-			if g.ShouldIgnoreField(field) || g.IsUnsupportedType(field.Type) {
+		for _, field := range g.GetSupportedFields(ts) {
+			if g.IsUnsupportedType(field.Type) {
 				continue
 			}
 			for _, fName := range field.Names {
@@ -257,8 +270,8 @@ func (g *emitter) generateGoTestComparer(ts *ast.TypeSpec) {
 	g.printf("func Compare%s(a, b %s) error {\n", name, name)
 	switch t := ts.Type.(type) {
 	case *ast.StructType:
-		for _, field := range t.Fields.List {
-			if g.ShouldIgnoreField(field) || g.IsUnsupportedType(field.Type) {
+		for _, field := range g.GetSupportedFields(ts) {
+			if g.IsUnsupportedType(field.Type) {
 				continue
 			}
 			for _, fName := range field.Names {
@@ -306,8 +319,8 @@ func (g *emitter) usesTimeType() bool {
 		var types []ast.Expr
 		switch t := ts.Type.(type) {
 		case *ast.StructType:
-			for _, field := range t.Fields.List {
-				if !g.ShouldIgnoreField(field) && !g.IsUnsupportedType(field.Type) {
+			for _, field := range g.GetSupportedFields(ts) {
+				if !g.IsUnsupportedType(field.Type) {
 					types = append(types, field.Type)
 				}
 			}
@@ -546,6 +559,9 @@ func (g *emitter) getGoTestGeneratorFunc(expr ast.Expr) string {
 		if name == "rune" {
 			return "gen.GenerateInt32"
 		}
+		if name == "uintptr" {
+			return "func(r *rand.Rand, d int) uintptr { return uintptr(gen.GenerateUint(r, d)) }"
+		}
 		return "gen.Generate" + strings.Title(name)
 	case *ast.SelectorExpr:
 		if g.ExprToString(t) == "time.Time" {
@@ -565,6 +581,11 @@ func (g *emitter) getGoTestGenerateExpr(expr ast.Expr, r, d string) string {
 		return fmt.Sprintf("Generate%s(%s, %s)", g.ExprToString(expr), r, d)
 	}
 	switch t := expr.(type) {
+	case *ast.Ident:
+		if t.Name == "uintptr" {
+			return fmt.Sprintf("uintptr(gen.GenerateUint(%s, %s))", r, d)
+		}
+		return fmt.Sprintf("%s(%s, %s)", g.getGoTestGeneratorFunc(expr), r, d)
 	case *ast.StarExpr:
 		return fmt.Sprintf("gen.GeneratePointer(%s, %s, %s)", r, d, g.getGoTestGeneratorFunc(t.X))
 	case *ast.ArrayType:

@@ -148,7 +148,7 @@ func isByte(e ast.Expr) bool {
 func (g *generator) typ(e ast.Expr) string {
 	switch t := e.(type) {
 	case *ast.Ident:
-		m := map[string]string{"string": "String", "bool": "Boolean", "int": "Long", "uint": "Long", "byte": "Short", "rune": "Int", "int8": "Byte", "uint8": "Short", "int16": "Short", "uint16": "Int", "int32": "Int", "uint32": "Long", "int64": "Long", "uint64": "Long", "float32": "Float", "float64": "Double"}
+		m := map[string]string{"string": "String", "bool": "Boolean", "int": "Long", "uint": "Long", "uintptr": "Long", "byte": "Short", "rune": "Int", "int8": "Byte", "uint8": "Short", "int16": "Short", "uint16": "Int", "int32": "Int", "uint32": "Long", "int64": "Long", "uint64": "Long", "float32": "Float", "float64": "Double"}
 		if v, ok := m[t.Name]; ok {
 			return v
 		}
@@ -185,7 +185,7 @@ func (g *generator) def(e ast.Expr) string {
 			return "0f"
 		case "float64":
 			return "0d"
-		case "int", "uint", "uint32", "int64", "uint64":
+		case "int", "uint", "uintptr", "uint32", "int64", "uint64":
 			return "0L"
 		default:
 			return t.Name + "()"
@@ -219,7 +219,7 @@ func (g *generator) codec(e ast.Expr) string {
 		switch t.Name {
 		case "int":
 			return "BencGenerated.signed"
-		case "uint":
+		case "uint", "uintptr":
 			return "BencGenerated.unsigned"
 		case "byte", "uint8":
 			return "BencGenerated.u8"

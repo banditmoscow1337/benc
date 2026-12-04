@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -11,6 +12,15 @@ import (
 
 	"github.com/banditmoscow1337/astgen"
 )
+
+var errRecursive = errors.New("recursive type")
+
+// Options configures benc validation and code generation behavior.
+type Options struct {
+	// IgnoreUnsupported skips struct fields with unsupported types, embedded
+	// declarations, or unexported names instead of failing validation.
+	IgnoreUnsupported bool
+}
 
 // Generator is the legacy benc generator interface retained for existing
 // language packages and conformance tests. New generators should implement
@@ -24,7 +34,8 @@ type Generator interface {
 // filtering, and output bridging for all 12 benc language targets.
 type Context struct {
 	*astgen.Context
-	Output *astgen.Output
+	Output            *astgen.Output
+	IgnoreUnsupported bool
 }
 
 // NewContext creates a new shared context backed by astgen.Context.
@@ -37,9 +48,16 @@ func NewContext(inputFile string) *Context {
 // WrapContext wraps an existing astgen.Context (and optional buffered Output)
 // for benc generators and validators.
 func WrapContext(ctx *astgen.Context, out *astgen.Output) *Context {
+	return WrapContextWithOptions(ctx, out, Options{})
+}
+
+// WrapContextWithOptions wraps an existing astgen.Context (and optional buffered
+// Output) with explicit benc Options.
+func WrapContextWithOptions(ctx *astgen.Context, out *astgen.Output, opts Options) *Context {
 	return &Context{
-		Context: ctx,
-		Output:  out,
+		Context:           ctx,
+		Output:            out,
+		IgnoreUnsupported: opts.IgnoreUnsupported,
 	}
 }
 
@@ -61,26 +79,33 @@ func (p *adaptedParser) Parse(ctx *astgen.Context) error {
 // AdaptGenerator adapts a legacy benc Generator factory into an astgen.Generator
 // (which also implements astgen.TestGenerator).
 func AdaptGenerator(name string, factory func(*Context) Generator) astgen.Generator {
-	return &adaptedGenerator{name: name, factory: factory}
+	return AdaptGeneratorWithOptions(name, Options{}, factory)
+}
+
+// AdaptGeneratorWithOptions adapts a legacy benc Generator factory into an
+// astgen.Generator configured with opts.
+func AdaptGeneratorWithOptions(name string, opts Options, factory func(*Context) Generator) astgen.Generator {
+	return &adaptedGenerator{name: name, opts: opts, factory: factory}
 }
 
 type adaptedGenerator struct {
 	name    string
+	opts    Options
 	factory func(*Context) Generator
 }
 
 func (g *adaptedGenerator) Name() string { return g.name }
 
 func (g *adaptedGenerator) Validate(ctx *astgen.Context) error {
-	return WrapContext(ctx, nil).Validate()
+	return WrapContextWithOptions(ctx, nil, g.opts).Validate()
 }
 
 func (g *adaptedGenerator) Generate(ctx *astgen.Context, out *astgen.Output) error {
-	return g.factory(WrapContext(ctx, out)).Generate()
+	return g.factory(WrapContextWithOptions(ctx, out, g.opts)).Generate()
 }
 
 func (g *adaptedGenerator) GenerateTests(ctx *astgen.Context, out *astgen.Output) error {
-	return g.factory(WrapContext(ctx, out)).Tests()
+	return g.factory(WrapContextWithOptions(ctx, out, g.opts)).Tests()
 }
 
 // ShouldIgnoreField checks if the field is excluded via `benc:"-"` / `benc:"ignore"`
@@ -95,12 +120,45 @@ func (c *Context) IsUnsupportedType(expr ast.Expr) bool {
 	return c.validateExpr(expr, nil, false) != nil
 }
 
-// GetSupportedFields filters fields of a struct based on benc ignore tags/comments.
+// GetSupportedFields filters fields of a struct based on benc ignore tags/comments
+// and, when IgnoreUnsupported is enabled, omits embedded, unexported, or
+// unsupported-type fields.
 func (c *Context) GetSupportedFields(ts *ast.TypeSpec) []*ast.Field {
 	var supportedFields []*ast.Field
-	for _, field := range ts.Type.(*ast.StructType).Fields.List {
+	st, ok := ts.Type.(*ast.StructType)
+	if !ok || st.Fields == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	if ts.Name != nil && ts.Name.Name != "" {
+		seen[ts.Name.Name] = true
+	}
+	for _, field := range st.Fields.List {
 		if c.ShouldIgnoreField(field) {
 			continue
+		}
+		if c.IgnoreUnsupported {
+			if len(field.Names) == 0 {
+				continue
+			}
+			if c.validateExpr(field.Type, seen, false) != nil {
+				continue
+			}
+			var exported []*ast.Ident
+			for _, name := range field.Names {
+				if token.IsIdentifier(name.Name) && name.IsExported() {
+					exported = append(exported, name)
+				}
+			}
+			if len(exported) == 0 {
+				continue
+			}
+			if len(exported) != len(field.Names) {
+				cloned := *field
+				cloned.Names = exported
+				supportedFields = append(supportedFields, &cloned)
+				continue
+			}
 		}
 		supportedFields = append(supportedFields, field)
 	}
@@ -156,21 +214,31 @@ func (c *Context) Validate() error {
 				if c.ShouldIgnoreField(f) {
 					continue
 				}
-				included++
 				if len(f.Names) == 0 {
+					if c.IgnoreUnsupported {
+						continue
+					}
 					return c.Problem(f.Pos(), "%s: embedded fields require benc:\"-\" or //benc:ignore", ts.Name.Name)
 				}
+				typeErr := c.validateExpr(f.Type, map[string]bool{ts.Name.Name: true}, false)
 				for _, name := range f.Names {
 					if seen[name.Name] {
 						return c.Problem(name.Pos(), "%s.%s: duplicate field", ts.Name.Name, name.Name)
 					}
 					seen[name.Name] = true
 					if !token.IsIdentifier(name.Name) || !name.IsExported() {
+						if c.IgnoreUnsupported {
+							continue
+						}
 						return c.Problem(name.Pos(), "%s.%s: field must be exported", ts.Name.Name, name.Name)
 					}
-					if err := c.validateExpr(f.Type, map[string]bool{ts.Name.Name: true}, false); err != nil {
-						return c.Problem(f.Pos(), "%s.%s: %v", ts.Name.Name, name.Name, err)
+					if typeErr != nil {
+						if c.IgnoreUnsupported {
+							continue
+						}
+						return c.Problem(f.Pos(), "%s.%s: %v", ts.Name.Name, name.Name, typeErr)
 					}
+					included++
 				}
 			}
 			if included == 0 {
@@ -189,7 +257,7 @@ func (c *Context) Validate() error {
 
 var primitives = map[string]bool{
 	"bool": true, "byte": true, "rune": true, "string": true,
-	"int": true, "uint": true,
+	"int": true, "uint": true, "uintptr": true,
 	"int8": true, "uint8": true, "int16": true, "uint16": true,
 	"int32": true, "uint32": true, "int64": true, "uint64": true,
 	"float32": true, "float64": true,
@@ -212,7 +280,7 @@ func (c *Context) validateExpr(e ast.Expr, seen map[string]bool, mapKey bool) er
 			return fmt.Errorf("unknown or unsupported type %s", t.Name)
 		}
 		if seen[t.Name] {
-			return fmt.Errorf("recursive type %s is not supported across all targets", t.Name)
+			return fmt.Errorf("%w %s is not supported across all targets", errRecursive, t.Name)
 		}
 		if seen == nil {
 			seen = map[string]bool{}
@@ -226,12 +294,34 @@ func (c *Context) validateExpr(e ast.Expr, seen map[string]bool, mapKey bool) er
 		case *ast.MapType:
 			return c.validateExpr(d, next, false)
 		case *ast.StructType:
+			if d.Fields == nil || len(d.Fields.List) == 0 {
+				return fmt.Errorf("empty struct %s is not supported", t.Name)
+			}
+			included := 0
 			for _, f := range d.Fields.List {
-				if !c.ShouldIgnoreField(f) {
-					if err := c.validateExpr(f.Type, next, false); err != nil {
-						return err
+				if c.ShouldIgnoreField(f) {
+					continue
+				}
+				if len(f.Names) == 0 {
+					if c.IgnoreUnsupported {
+						continue
+					}
+					return fmt.Errorf("embedded fields in %s require benc:\"-\" or //benc:ignore", t.Name)
+				}
+				if err := c.validateExpr(f.Type, next, false); err != nil {
+					if c.IgnoreUnsupported && !errors.Is(err, errRecursive) {
+						continue
+					}
+					return err
+				}
+				for _, name := range f.Names {
+					if token.IsIdentifier(name.Name) && name.IsExported() {
+						included++
 					}
 				}
+			}
+			if c.IgnoreUnsupported && included == 0 {
+				return fmt.Errorf("all fields of %s are unsupported or excluded", t.Name)
 			}
 			return nil
 		}

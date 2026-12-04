@@ -57,7 +57,7 @@ func (g *generator) ctype(e ast.Expr) string {
 			return "int32_t"
 		case "int":
 			return "intptr_t"
-		case "uint":
+		case "uint", "uintptr":
 			return "uintptr_t"
 		case "int8", "int16", "int64", "uint16", "uint32", "uint64":
 			return t.Name + "_t"
@@ -92,8 +92,8 @@ func (g *generator) def(e ast.Expr) {
 }
 
 func (g *generator) fields(ts *ast.TypeSpec) []*ast.Field {
-	if st, ok := ts.Type.(*ast.StructType); ok {
-		return g.GetSupportedFields(&ast.TypeSpec{Type: st})
+	if _, ok := ts.Type.(*ast.StructType); ok {
+		return g.GetSupportedFields(ts)
 	}
 	return []*ast.Field{{Names: []*ast.Ident{ast.NewIdent("benc_value")}, Type: ts.Type}}
 }
@@ -166,7 +166,7 @@ func (g *generator) callback(e ast.Expr) {
 			g.printf("return %s_size(v);", t.Name)
 		} else if t.Name == "string" {
 			g.printf("return bstd_size_string(v->data,v->data_len);")
-		} else if t.Name == "int" || t.Name == "uint" {
+		} else if t.Name == "int" || t.Name == "uint" || t.Name == "uintptr" {
 			g.printf("return bstd_size_%s(*v);", cBstdName(t.Name))
 		} else {
 			g.printf("(void)v; return bstd_size_%s();", cBstdName(t.Name))
@@ -314,6 +314,8 @@ func cBstdName(goName string) string {
 		return "uint8"
 	case "rune":
 		return "int32"
+	case "uintptr":
+		return "uint"
 	}
 	return goName
 }

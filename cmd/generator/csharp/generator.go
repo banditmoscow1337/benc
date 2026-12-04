@@ -104,7 +104,7 @@ func isByte(e ast.Expr) bool {
 func (g *generator) typ(e ast.Expr) string {
 	switch t := e.(type) {
 	case *ast.Ident:
-		m := map[string]string{"string": "string", "bool": "bool", "byte": "byte", "rune": "int", "int": "nint", "uint": "nuint", "int8": "sbyte", "uint8": "byte", "int16": "short", "uint16": "ushort", "int32": "int", "uint32": "uint", "int64": "long", "uint64": "ulong", "float32": "float", "float64": "double"}
+		m := map[string]string{"string": "string", "bool": "bool", "byte": "byte", "rune": "int", "int": "nint", "uint": "nuint", "uintptr": "nuint", "int8": "sbyte", "uint8": "byte", "int16": "short", "uint16": "ushort", "int32": "int", "uint32": "uint", "int64": "long", "uint64": "ulong", "float32": "float", "float64": "double"}
 		if v, ok := m[t.Name]; ok {
 			return v
 		}
@@ -135,7 +135,7 @@ func (g *generator) def(e ast.Expr) string {
 			return "0f"
 		case "float64":
 			return "0d"
-		case "int", "uint", "byte", "rune", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
+		case "int", "uint", "uintptr", "byte", "rune", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
 			return "0"
 		default:
 			return "new " + t.Name + "()"
@@ -172,7 +172,7 @@ func csMethod(s string) string {
 		return "Double"
 	case "rune":
 		return "Int32"
-	case "int", "uint":
+	case "int", "uint", "uintptr":
 		return "Varint"
 	default:
 		return strings.ToUpper(s[:1]) + s[1:]
@@ -187,7 +187,7 @@ func (g *generator) size(e ast.Expr, v string) string {
 		if t.Name == "string" {
 			return "BstdSerializer.GetSizeString(" + v + ")"
 		}
-		if t.Name == "int" || t.Name == "uint" {
+		if t.Name == "int" || t.Name == "uint" || t.Name == "uintptr" {
 			return "BstdSerializer.GetSizeVarint(" + v + ")"
 		}
 		return "BstdSerializer.GetSize" + csMethod(t.Name) + "()"
@@ -235,7 +235,7 @@ func (g *generator) write(e ast.Expr, b, v string) string {
 			return v + ".Marshal(ref " + b + ");"
 		}
 		method := csMethod(t.Name)
-		if t.Name == "int" || t.Name == "uint" {
+		if t.Name == "int" || t.Name == "uint" || t.Name == "uintptr" {
 			method = "Varint"
 		}
 		return "BstdSerializer.Write" + method + "(ref " + b + ", " + v + ");"
@@ -273,7 +273,7 @@ func (g *generator) read(e ast.Expr, b string) string {
 		if t.Name == "int" {
 			method = "SignedVarint"
 		}
-		if t.Name == "uint" {
+		if t.Name == "uint" || t.Name == "uintptr" {
 			method = "Varint"
 		}
 		return "BstdSerializer.Read" + method + "(ref " + b + ")"
