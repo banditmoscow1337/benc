@@ -117,7 +117,7 @@ func (*goSpec) TestImports(*astgen.Context) []goemit.Import {
 		{Path: "math/rand"},
 		{Path: "testing"},
 		{Path: "time"},
-		{Alias: "btst", Path: "github.com/banditmoscow1337/benc/std/golang"},
+		{Alias: "gen", Path: "github.com/banditmoscow1337/astgen"},
 	}
 }
 
@@ -262,7 +262,7 @@ func (g *emitter) generateGoTestComparer(ts *ast.TypeSpec) {
 				continue
 			}
 			for _, fName := range field.Names {
-				g.printf("\tif err := btst.CompareField(%q, %s); err != nil {\n\t\treturn err\n\t}\n", fName.Name, g.getGoTestCompareExpr(field.Type, "a."+fName.Name, "b."+fName.Name))
+				g.printf("\tif err := gen.CompareField(%q, %s); err != nil {\n\t\treturn err\n\t}\n", fName.Name, g.getGoTestCompareExpr(field.Type, "a."+fName.Name, "b."+fName.Name))
 			}
 		}
 		g.printf("\treturn nil\n")
@@ -280,7 +280,7 @@ func (g *emitter) generateGoTestMain(ts *ast.TypeSpec) {
 	name := ts.Name.Name
 	g.printf("func Test%s(t *testing.T) {\n", name)
 	g.printf("\tr := rand.New(rand.NewSource(time.Now().UnixNano()))\n")
-	g.printf("\toriginal := Generate%s(r, btst.MaxDepth)\n\n", name)
+	g.printf("\toriginal := Generate%s(r, gen.MaxDepth)\n\n", name)
 	g.printf("\ts := original.Size()\n")
 	g.printf("\tbuf := make([]byte, s)\n")
 	g.printf("\tn := original.Marshal(0, buf)\n\n")
@@ -544,12 +544,12 @@ func (g *emitter) getGoTestGeneratorFunc(expr ast.Expr) string {
 	case *ast.Ident:
 		name := g.getTypeInfo(t).TypeName
 		if name == "rune" {
-			return "btst.GenerateInt32"
+			return "gen.GenerateInt32"
 		}
-		return "btst.Generate" + strings.Title(name)
+		return "gen.Generate" + strings.Title(name)
 	case *ast.SelectorExpr:
 		if g.ExprToString(t) == "time.Time" {
-			return "btst.GenerateTime"
+			return "gen.GenerateTime"
 		}
 	case *ast.ArrayType:
 		if t.Len != nil {
@@ -566,14 +566,14 @@ func (g *emitter) getGoTestGenerateExpr(expr ast.Expr, r, d string) string {
 	}
 	switch t := expr.(type) {
 	case *ast.StarExpr:
-		return fmt.Sprintf("btst.GeneratePointer(%s, %s, %s)", r, d, g.getGoTestGeneratorFunc(t.X))
+		return fmt.Sprintf("gen.GeneratePointer(%s, %s, %s)", r, d, g.getGoTestGeneratorFunc(t.X))
 	case *ast.ArrayType:
 		if t.Len != nil {
 			return fmt.Sprintf("(%s)(%s, %s)", g.getGoTestGeneratorFunc(expr), r, d)
 		}
-		return fmt.Sprintf("btst.GenerateSlice(%s, %s, %s)", r, d, g.getGoTestGeneratorFunc(t.Elt))
+		return fmt.Sprintf("gen.GenerateSlice(%s, %s, %s)", r, d, g.getGoTestGeneratorFunc(t.Elt))
 	case *ast.MapType:
-		return fmt.Sprintf("btst.GenerateMap(%s, %s, %s, %s)", r, d, g.getGoTestGeneratorFunc(t.Key), g.getGoTestGeneratorFunc(t.Value))
+		return fmt.Sprintf("gen.GenerateMap(%s, %s, %s, %s)", r, d, g.getGoTestGeneratorFunc(t.Key), g.getGoTestGeneratorFunc(t.Value))
 	default:
 		return fmt.Sprintf("%s(%s, %s)", g.getGoTestGeneratorFunc(expr), r, d)
 	}
@@ -586,11 +586,11 @@ func (g *emitter) getGoTestComparerFunc(expr ast.Expr) string {
 	switch t := expr.(type) {
 	case *ast.SelectorExpr:
 		if g.ExprToString(expr) == "time.Time" {
-			return "btst.CompareTime"
+			return "gen.CompareTime"
 		}
-		return fmt.Sprintf("btst.ComparePrimitive[%s]", g.ExprToString(expr))
+		return fmt.Sprintf("gen.ComparePrimitive[%s]", g.ExprToString(expr))
 	case *ast.Ident:
-		return fmt.Sprintf("btst.ComparePrimitive[%s]", g.ExprToString(expr))
+		return fmt.Sprintf("gen.ComparePrimitive[%s]", g.ExprToString(expr))
 	default:
 		name := g.ExprToString(t)
 		return fmt.Sprintf("func(a, b %s) error { return %s }", name, g.getGoTestCompareExpr(expr, "a", "b"))
@@ -604,23 +604,23 @@ func (g *emitter) getGoTestCompareExpr(expr ast.Expr, a, b string) string {
 	switch t := expr.(type) {
 	case *ast.SelectorExpr:
 		if g.ExprToString(t) == "time.Time" {
-			return fmt.Sprintf("btst.CompareTime(%s, %s)", a, b)
+			return fmt.Sprintf("gen.CompareTime(%s, %s)", a, b)
 		}
-		return fmt.Sprintf("btst.ComparePrimitive(%s, %s)", a, b)
+		return fmt.Sprintf("gen.ComparePrimitive(%s, %s)", a, b)
 	case *ast.StarExpr:
-		return fmt.Sprintf("btst.ComparePointer(%s, %s, %s)", a, b, g.getGoTestComparerFunc(t.X))
+		return fmt.Sprintf("gen.ComparePointer(%s, %s, %s)", a, b, g.getGoTestComparerFunc(t.X))
 	case *ast.ArrayType:
 		if t.Len != nil {
-			return fmt.Sprintf("btst.CompareSlice(%s[:], %s[:], %s)", a, b, g.getGoTestComparerFunc(t.Elt))
+			return fmt.Sprintf("gen.CompareSlice(%s[:], %s[:], %s)", a, b, g.getGoTestComparerFunc(t.Elt))
 		}
-		return fmt.Sprintf("btst.CompareSlice(%s, %s, %s)", a, b, g.getGoTestComparerFunc(t.Elt))
+		return fmt.Sprintf("gen.CompareSlice(%s, %s, %s)", a, b, g.getGoTestComparerFunc(t.Elt))
 	case *ast.MapType:
-		comparer := "btst.CompareMap"
+		comparer := "gen.CompareMap"
 		if _, ok := t.Key.(*ast.StarExpr); ok {
-			comparer = "btst.ComparePointerKeyMap"
+			comparer = "gen.ComparePointerKeyMap"
 		}
 		return fmt.Sprintf("%s(%s, %s, %s)", comparer, a, b, g.getGoTestComparerFunc(t.Value))
 	default:
-		return fmt.Sprintf("btst.ComparePrimitive(%s, %s)", a, b)
+		return fmt.Sprintf("gen.ComparePrimitive(%s, %s)", a, b)
 	}
 }
