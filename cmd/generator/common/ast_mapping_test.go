@@ -6,10 +6,10 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/banditmoscow1337/benc/cmd/generator/c"
-	"github.com/banditmoscow1337/benc/cmd/generator/common"
-	"github.com/banditmoscow1337/benc/cmd/generator/golang"
-	"github.com/banditmoscow1337/benc/cmd/generator/javascript"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/c"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/common"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/golang"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/javascript"
 )
 
 // The equivalent source declarations must enter every generator as the same

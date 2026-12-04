@@ -10,7 +10,7 @@ import (
 	"strings"
 	"text/scanner"
 
-	"github.com/banditmoscow1337/benc/cmd/generator/common"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/common"
 )
 
 // Parse accepts the deliberately small C++20 declaration subset emitted by

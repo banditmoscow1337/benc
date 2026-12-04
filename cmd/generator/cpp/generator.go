@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"go/ast"
 
-	"github.com/banditmoscow1337/benc/cmd/generator/common"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/common"
 )
 
 type generator struct {

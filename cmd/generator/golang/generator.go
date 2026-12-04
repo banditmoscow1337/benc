@@ -8,7 +8,7 @@ import (
 
 	"github.com/banditmoscow1337/astgen"
 	"github.com/banditmoscow1337/astgen/goemit"
-	"github.com/banditmoscow1337/benc/cmd/generator/common"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/common"
 )
 
 // Spec returns the goemit.GoSpec implementation for benc's Go code generator.
@@ -92,7 +92,7 @@ func (s *goSpec) Imports(ctx *astgen.Context) []goemit.Import {
 	if g.usesTimeType() {
 		imports = append(imports, goemit.Import{Path: "time"})
 	}
-	imports = append(imports, goemit.Import{Alias: "bstd", Path: "github.com/banditmoscow1337/benc/std/golang"})
+	imports = append(imports, goemit.Import{Alias: "bstd", Path: "github.com/banditmoscow1337/benc/v2/std/golang"})
 	return imports
 }
 

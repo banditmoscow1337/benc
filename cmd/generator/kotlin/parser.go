@@ -11,7 +11,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/banditmoscow1337/benc/cmd/generator/common"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/common"
 )
 
 var class = regexp.MustCompile(`^(?:(?:public|internal|data|open)\s+)*class\s+([A-Za-z_][A-Za-z_0-9]*)\s*(?:\([^)]*\))?\s*\{\s*(?://\s*(.*))?$`)

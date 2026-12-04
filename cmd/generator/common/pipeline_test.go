@@ -3,19 +3,19 @@ package common_test
 import (
 	"fmt"
 	"github.com/banditmoscow1337/astgen"
-	"github.com/banditmoscow1337/benc/cmd/generator/c"
-	"github.com/banditmoscow1337/benc/cmd/generator/common"
-	"github.com/banditmoscow1337/benc/cmd/generator/cpp"
-	"github.com/banditmoscow1337/benc/cmd/generator/csharp"
-	"github.com/banditmoscow1337/benc/cmd/generator/golang"
-	"github.com/banditmoscow1337/benc/cmd/generator/java"
-	"github.com/banditmoscow1337/benc/cmd/generator/javascript"
-	"github.com/banditmoscow1337/benc/cmd/generator/kotlin"
-	"github.com/banditmoscow1337/benc/cmd/generator/python"
-	"github.com/banditmoscow1337/benc/cmd/generator/rust"
-	"github.com/banditmoscow1337/benc/cmd/generator/scala"
-	"github.com/banditmoscow1337/benc/cmd/generator/swift"
-	"github.com/banditmoscow1337/benc/cmd/generator/typescript"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/c"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/common"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/cpp"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/csharp"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/golang"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/java"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/javascript"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/kotlin"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/python"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/rust"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/scala"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/swift"
+	"github.com/banditmoscow1337/benc/v2/cmd/generator/typescript"
 	"go/ast"
 	"os"
 	"os/exec"
@@ -261,7 +261,7 @@ func TestPipelineMatrix(t *testing.T) {
 			run(t, dir, filepath.Join(dir, "c-test"))
 			run(t, dir, "g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I"+filepath.Join(root, "std", "c++"), "model_benc_test.cpp", "-o", "cpp-test")
 			run(t, dir, filepath.Join(dir, "cpp-test"))
-			write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc v0.0.0\nreplace github.com/banditmoscow1337/benc => %s\n", root))
+			write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v0.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
 			goDir := filepath.Join(dir, "gopkg")
 			if err := os.Mkdir(goDir, 0755); err != nil {
 				t.Fatal(err)
@@ -340,7 +340,7 @@ func TestGeneratedWireValues(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc v0.0.0\nreplace github.com/banditmoscow1337/benc => %s\n", root))
+	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v0.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
 	goOutput := run(t, dir, goTool, "test", "-mod=mod", "-run", "TestWireValue", "-v", "./gopkg")
 	var want string
 	for _, line := range strings.Split(goOutput, "\n") {
@@ -548,7 +548,7 @@ type PtrModel struct {
 	if _, err := os.Stat(goTool); err != nil {
 		return
 	}
-	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc v0.0.0\nreplace github.com/banditmoscow1337/benc => %s\n", root))
+	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v0.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
 	goDir := filepath.Join(dir, "gopkg")
 	if err := os.Mkdir(goDir, 0755); err != nil {
 		t.Fatal(err)
@@ -639,7 +639,7 @@ type Coords struct {
 	if _, err := os.Stat(goTool); err != nil {
 		return
 	}
-	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc v0.0.0\nreplace github.com/banditmoscow1337/benc => %s\n", root))
+	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v0.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
 	goDir := filepath.Join(dir, "gopkg")
 	if err := os.Mkdir(goDir, 0755); err != nil {
 		t.Fatal(err)
