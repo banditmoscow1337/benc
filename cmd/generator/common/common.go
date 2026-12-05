@@ -21,7 +21,7 @@ type Options struct {
 	// declarations, or unexported names instead of failing validation.
 	IgnoreUnsupported bool
 	// AllowGoTypes allows Go-specific types that are not portable across all
-	// cross-language targets (such as `error` and `float32`/`float64` map keys).
+	// cross-language targets (such as `float32`/`float64` map keys).
 	AllowGoTypes bool
 }
 
@@ -274,12 +274,6 @@ func (c *Context) validateExpr(e ast.Expr, seen map[string]bool, mapKey bool) er
 		if primitives[t.Name] {
 			if mapKey && (t.Name == "float32" || t.Name == "float64") && !c.AllowGoTypes {
 				return fmt.Errorf("floating map keys are not supported across all targets")
-			}
-			return nil
-		}
-		if c.AllowGoTypes {
-			if mapKey {
-				return fmt.Errorf("error map keys are not supported")
 			}
 			return nil
 		}

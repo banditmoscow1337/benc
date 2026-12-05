@@ -262,7 +262,7 @@ func TestPipelineMatrix(t *testing.T) {
 			run(t, dir, filepath.Join(dir, "c-test"))
 			run(t, dir, "g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I"+filepath.Join(root, "std", "c++"), "model_benc_test.cpp", "-o", "cpp-test")
 			run(t, dir, filepath.Join(dir, "cpp-test"))
-			write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v0.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
+			write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v2.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
 			goDir := filepath.Join(dir, "gopkg")
 			if err := os.Mkdir(goDir, 0755); err != nil {
 				t.Fatal(err)
@@ -341,7 +341,7 @@ func TestGeneratedWireValues(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v0.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
+	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v2.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
 	goOutput := run(t, dir, goTool, "test", "-mod=mod", "-run", "TestWireValue", "-v", "./gopkg")
 	var want string
 	for _, line := range strings.Split(goOutput, "\n") {
@@ -549,7 +549,7 @@ type PtrModel struct {
 	if _, err := os.Stat(goTool); err != nil {
 		return
 	}
-	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v0.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
+	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v2.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
 	goDir := filepath.Join(dir, "gopkg")
 	if err := os.Mkdir(goDir, 0755); err != nil {
 		t.Fatal(err)
@@ -651,7 +651,7 @@ type Coords struct {
 	if _, err := os.Stat(goTool); err != nil {
 		return
 	}
-	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v0.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
+	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v2.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
 	goDir := filepath.Join(dir, "gopkg")
 	if err := os.Mkdir(goDir, 0755); err != nil {
 		t.Fatal(err)
