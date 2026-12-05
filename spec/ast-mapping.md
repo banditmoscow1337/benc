@@ -12,8 +12,9 @@ supported. Field types can be bool, string, signed/unsigned integers of
 8/16/32/64 bits, float32/64, `int`, `uint`, `uintptr`, `byte`, `rune`, `time.Time`,
 other named structs/maps, pointers, slices, fixed arrays with a positive
 integer literal length, and maps. Map keys must be scalar primitives other
-than floating-point values; pointers, collections, time and named structs
-cannot be map keys. `byte`/`uint8` and `rune`/`int32` are equivalent
+than floating-point values across all cross-language targets (the Go target also
+supports `float32`/`float64` map keys); pointers, collections,
+time and named structs cannot be map keys. `byte`/`uint8` and `rune`/`int32` are equivalent
 aliases for cross-language AST comparison. `[]byte` uses the bytes wire
 encoding; `[N]byte` uses exactly N bytes without a prefix.
 

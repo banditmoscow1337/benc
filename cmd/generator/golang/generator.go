@@ -20,6 +20,7 @@ func Spec() goemit.GoSpec {
 
 // SpecWithOptions returns the goemit.GoSpec implementation configured with opts.
 func SpecWithOptions(opts common.Options) goemit.GoSpec {
+	opts.AllowGoTypes = true
 	return &goSpec{opts: opts}
 }
 

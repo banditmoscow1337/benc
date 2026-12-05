@@ -2,6 +2,15 @@ package common_test
 
 import (
 	"fmt"
+	"go/ast"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+
 	"github.com/banditmoscow1337/astgen"
 	"github.com/banditmoscow1337/benc/v2/cmd/generator/c"
 	"github.com/banditmoscow1337/benc/v2/cmd/generator/common"
@@ -16,14 +25,6 @@ import (
 	"github.com/banditmoscow1337/benc/v2/cmd/generator/scala"
 	"github.com/banditmoscow1337/benc/v2/cmd/generator/swift"
 	"github.com/banditmoscow1337/benc/v2/cmd/generator/typescript"
-	"go/ast"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"reflect"
-	"runtime"
-	"strings"
-	"testing"
 )
 
 const modelSource = `package models
@@ -620,14 +621,25 @@ type Coords struct {
 		t.Fatal(err)
 	}
 	body := string(goFile)
-	for _, want := range []string{"v.ID", "v.UintPtrVal", "v.UintPtrValSlice", "v.UintPtrValMap", "v.UintPtrValMapSlice", "v.StructVal", "v.PointerVal", "v.ArrayVal"} {
+	for _, want := range []string{"v.ID", "v.UintPtrVal", "v.Int8ValMap", "v.UintPtrValSlice", "v.UintPtrValMap", "v.UintPtrValMapSlice", "v.StructVal", "v.PointerVal", "v.ArrayVal"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("generated Go file missing supported field %q", want)
 		}
 	}
-	for _, unwanted := range []string{"Complex64Val", "Complex128Val", "ErrorVal", "InterfaceVal", "EmptyStructVal", "Int8ValMap", "unexported"} {
+	for _, unwanted := range []string{"Complex64Val", "Complex128Val", "ErrorVal", "InterfaceVal", "EmptyStructVal", "unexported"} {
 		if strings.Contains(body, unwanted) {
 			t.Fatalf("generated Go file should have skipped unsupported field %q", unwanted)
+		}
+	}
+
+	testFile, err := os.ReadFile(filepath.Join(dir, "testStruct_benc_test.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	testBody := string(testFile)
+	for _, want := range []string{"Int8ValMap:"} {
+		if !strings.Contains(testBody, want) {
+			t.Fatalf("generated Go test file missing %q", want)
 		}
 	}
 

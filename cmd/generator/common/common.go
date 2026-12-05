@@ -20,6 +20,9 @@ type Options struct {
 	// IgnoreUnsupported skips struct fields with unsupported types, embedded
 	// declarations, or unexported names instead of failing validation.
 	IgnoreUnsupported bool
+	// AllowGoTypes allows Go-specific types that are not portable across all
+	// cross-language targets (such as `error` and `float32`/`float64` map keys).
+	AllowGoTypes bool
 }
 
 // Generator is the legacy benc generator interface retained for existing
@@ -36,6 +39,7 @@ type Context struct {
 	*astgen.Context
 	Output            *astgen.Output
 	IgnoreUnsupported bool
+	AllowGoTypes      bool
 }
 
 // NewContext creates a new shared context backed by astgen.Context.
@@ -58,6 +62,7 @@ func WrapContextWithOptions(ctx *astgen.Context, out *astgen.Output, opts Option
 		Context:           ctx,
 		Output:            out,
 		IgnoreUnsupported: opts.IgnoreUnsupported,
+		AllowGoTypes:      opts.AllowGoTypes,
 	}
 }
 
@@ -267,8 +272,14 @@ func (c *Context) validateExpr(e ast.Expr, seen map[string]bool, mapKey bool) er
 	switch t := e.(type) {
 	case *ast.Ident:
 		if primitives[t.Name] {
-			if mapKey && (t.Name == "float32" || t.Name == "float64") {
+			if mapKey && (t.Name == "float32" || t.Name == "float64") && !c.AllowGoTypes {
 				return fmt.Errorf("floating map keys are not supported across all targets")
+			}
+			return nil
+		}
+		if c.AllowGoTypes {
+			if mapKey {
+				return fmt.Errorf("error map keys are not supported")
 			}
 			return nil
 		}
