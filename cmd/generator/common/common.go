@@ -189,6 +189,17 @@ func (ctx *Context) WriteFile(content *bytes.Buffer, prefix, lang string) error 
 	return nil
 }
 
+var bencTagSchema = &astgen.TagSchema{
+	Namespace:        "benc",
+	StrictDirectives: true,
+	StrictFlags:      true,
+	StrictOptions:    true,
+	Flags: map[string]astgen.FlagRule{
+		"-":      {Exclusive: true},
+		"ignore": {Exclusive: true},
+	},
+}
+
 // Validate checks the Go AST against benc wire v1 rules before creating any output.
 func (c *Context) Validate() error {
 	if len(c.Types) == 0 {
@@ -203,6 +214,9 @@ func (c *Context) Validate() error {
 			return c.Problem(ts.Pos(), "duplicate type %s", ts.Name.Name)
 		}
 		c.TypeSpecs[ts.Name.Name] = ts
+	}
+	if err := bencTagSchema.Validate(c.Context); err != nil {
+		return err
 	}
 	for _, ts := range c.Types {
 		if ts.Assign.IsValid() {

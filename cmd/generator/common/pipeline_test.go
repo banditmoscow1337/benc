@@ -667,3 +667,70 @@ type Coords struct {
 	}
 	run(t, dir, goTool, "test", "-mod=mod", "./gopkg")
 }
+
+func TestBencTagSchemaValidation(t *testing.T) {
+	validSrc := `package example
+
+type Model struct {
+	ID      int32  ` + "`ggdb:\"pk\"`" + `
+	SkipTag string ` + "`benc:\"-\"`" + `
+	SkipKey string ` + "`benc:\"ignore\"`" + `
+	Legacy  string //benc:ignore
+}
+`
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "valid.go")
+	write(t, validPath, validSrc)
+	ctx := common.NewContext(validPath)
+	if err := golang.Parse(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.Validate(); err != nil {
+		t.Fatalf("expected valid benc tags to pass, got: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		src     string
+		wantErr string
+	}{
+		{
+			name:    "unknown flag typo",
+			src:     "package example\ntype Model struct {\n\tID int32\n\tBad string `benc:\"ignroe\"`\n}\n",
+			wantErr: `unknown benc flag "ignroe"`,
+		},
+		{
+			name:    "unknown option",
+			src:     "package example\ntype Model struct {\n\tID int32\n\tBad string `benc:\"foo=bar\"`\n}\n",
+			wantErr: `unknown benc option "foo"`,
+		},
+		{
+			name:    "exclusive flag combined",
+			src:     "package example\ntype Model struct {\n\tID int32\n\tBad string `benc:\"-,ignore\"`\n}\n",
+			wantErr: "cannot be combined",
+		},
+		{
+			name:    "unknown type directive",
+			src:     "package example\n//benc:foo=bar\ntype Model struct {\n\tID int32\n}\n",
+			wantErr: `unknown //benc directive "foo"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "bad.go")
+			write(t, p, tc.src)
+			c := common.NewContext(p)
+			if err := golang.Parse(c); err != nil {
+				t.Fatal(err)
+			}
+			err := c.Validate()
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
