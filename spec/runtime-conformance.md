@@ -41,7 +41,7 @@ gcc -std=c17 -Wall -Wextra -Werror std/c/hardening_test.c -o /tmp/benc-hardening
 g++ -std=c++20 -Wall -Wextra -Werror std/c++/test.cpp -o /tmp/benc-cpp && /tmp/benc-cpp
 python3 -m unittest discover -s std/python -p '*test.py'
 npm --prefix std/javascript test
-bash testdata/conformance/package-smoke.sh javascript
+(cd conformance && go test -v -run TestPackageSmoke/javascript ./...)
 cargo test --manifest-path std/rust/Cargo.toml
 mvn -f std/java/pom.xml test
 gradle -p std/kotlin test

@@ -1,14 +1,25 @@
 # Executable generator examples
 
-From the repository root, run `bash examples/quickstart.sh js`, `py`, `c`,
-`cpp` or `java`. Each run starts with a Go type declaration, passes it through
-Go AST to the selected target, compiles or interprets the generated consumer,
-and runs its generated test in a fresh temporary directory. Install the Go
-toolchain and the selected language toolchain first.
+All cross-language consumer smoke tests live in the unified `conformance/` Go
+module. From `conformance/`, run:
 
-For Rust, Kotlin, C#, Swift, Scala and TypeScript, run
-`bash testdata/conformance/generated-native.sh rust` (or `kotlin`, `csharp`,
-`swift`, `scala`, `typescript`). The optional second argument selects another
-source parser, for example `bash testdata/conformance/generated-native.sh
-rust py` for Python declarations → Go AST → Rust output. That fixture
-compares nonzero wire bytes with the independent Go value.
+```sh
+cd conformance
+go test -v -run TestGeneratedWire/go/js ./...
+go test -v -run TestGeneratedWire/go/py ./...
+go test -v -run TestGeneratedWire/go/c ./...
+go test -v -run TestGeneratedWire/go/cpp ./...
+go test -v -run TestGeneratedWire/go/java ./...
+go test -v -run TestGeneratedWire/go/rs ./...
+go test -v -run TestGeneratedWire/go/kt ./...
+go test -v -run TestGeneratedWire/go/cs ./...
+go test -v -run TestGeneratedWire/go/swift ./...
+go test -v -run TestGeneratedWire/go/scala ./...
+go test -v -run TestGeneratedWire/go/ts ./...
+```
+
+Each subtest starts from a source declaration, passes it through Go AST to the
+selected target, compiles or interprets the generated consumer in a fresh
+temporary directory, and compares nonzero wire bytes against the Go reference.
+Replace `go` with any other source language (for example
+`TestGeneratedWire/py/rs`) to exercise non-Go source parsers.

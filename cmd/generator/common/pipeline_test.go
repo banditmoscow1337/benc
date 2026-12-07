@@ -183,20 +183,9 @@ func generatedFiles(t *testing.T, dir string) map[string][]byte {
 	return files
 }
 
-func requireTools(t *testing.T, names ...string) {
-	t.Helper()
-	for _, name := range names {
-		if _, err := exec.LookPath(name); err != nil {
-			if os.Getenv("CI") == "true" {
-				t.Fatalf("required compiler %s unavailable: %v", name, err)
-			}
-			t.Skipf("%s unavailable", name)
-		}
-	}
-}
-
 // Each source parser must produce the same Go AST and feed every target.
-// Generated tests compile and execute against the actual runtime libraries.
+// This root test stays pure-Go (compiling and running the Go target);
+// cross-language compiler and wire checks live in the conformance module.
 func TestPipelineMatrix(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
@@ -206,17 +195,12 @@ func TestPipelineMatrix(t *testing.T) {
 	if _, err := os.Stat(goTool); err != nil {
 		t.Skip("Go toolchain unavailable")
 	}
-	requireTools(t, "gcc", "g++", "node", "python3", "java")
 	fixture := t.TempDir()
 	original := filepath.Join(fixture, "model.go")
 	write(t, original, modelSource)
 	source := parse(t, original)
 	want := signature(source)
 	generate(t, source)
-	jsRuntime, err := os.ReadFile(filepath.Join(root, "std", "javascript", "std.js"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, input := range []struct{ name, path string }{{"go", original}, {"c", filepath.Join(fixture, "model_benc.h")}, {"cpp", filepath.Join(fixture, "model_benc.hpp")}, {"js", filepath.Join(fixture, "model_benc.js")}, {"ts", filepath.Join(fixture, "model_benc.d.ts")}, {"py", filepath.Join(fixture, "model_benc.py")}, {"rs", filepath.Join(fixture, "model_benc.rs")}, {"java", filepath.Join(fixture, "model_benc.java")}, {"kt", filepath.Join(fixture, "model_benc.kt")}, {"cs", filepath.Join(fixture, "model_benc.cs")}, {"swift", filepath.Join(fixture, "model_benc.swift")}, {"scala", filepath.Join(fixture, "model_benc.scala")}} {
 		t.Run(input.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -238,31 +222,7 @@ func TestPipelineMatrix(t *testing.T) {
 			if second := generatedFiles(t, dir); !reflect.DeepEqual(first, second) {
 				t.Fatal("generated files changed on repeated generation")
 			}
-			if err := os.WriteFile(filepath.Join(dir, "std.js"), jsRuntime, 0644); err != nil {
-				t.Fatal(err)
-			}
-			pyRuntime, err := os.ReadFile(filepath.Join(root, "std", "python", "bstd.py"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "bstd.py"), pyRuntime, 0644); err != nil {
-				t.Fatal(err)
-			}
-			run(t, dir, "python3", "model_benc_test.py")
-			run(t, dir, "node", "model_benc_test.js")
-			javaSources := []string{"java", "com.sun.tools.javac.Main", "-d", dir}
-			for _, file := range []string{"Bstd.java", "BencException.java", "BencBufferTooSmallException.java", "BencOverflowException.java"} {
-				javaSources = append(javaSources, filepath.Join(root, "std", "java", "src", "main", "java", "main", "com", "benc", file))
-			}
-			javaSources = append(javaSources, "model_benc.java", "model_benc_test.java")
-			run(t, dir, javaSources[0], javaSources[1:]...)
-			run(t, dir, "java", "-cp", dir, "BencGeneratedTest")
-			run(t, dir, "gcc", "-std=c17", "-Wall", "-Wextra", "-Werror", "-DBSTD_IMPLEMENTATION", "-x", "c", "-c", filepath.Join(root, "std", "c", "benc.h"), "-o", "bstd.o")
-			run(t, dir, "gcc", "-std=c17", "-Wall", "-Wextra", "-Werror", "-I"+filepath.Join(root, "std", "c"), "model_benc.c", "model_benc_test.c", "bstd.o", "-o", "c-test")
-			run(t, dir, filepath.Join(dir, "c-test"))
-			run(t, dir, "g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I"+filepath.Join(root, "std", "c++"), "model_benc_test.cpp", "-o", "cpp-test")
-			run(t, dir, filepath.Join(dir, "cpp-test"))
-			write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v2.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
+			write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.26.0\nrequire github.com/banditmoscow1337/benc/v2 v2.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
 			goDir := filepath.Join(dir, "gopkg")
 			if err := os.Mkdir(goDir, 0755); err != nil {
 				t.Fatal(err)
@@ -281,96 +241,6 @@ func TestPipelineMatrix(t *testing.T) {
 			}
 			run(t, dir, goTool, "test", "-mod=mod", "./gopkg")
 		})
-	}
-}
-
-// Compare a nonzero value byte-for-byte across all four generated encoders.
-// It covers embedded NUL, varints, arrays, bytes, nested collections, named
-// maps and a time value with nanoseconds beyond Date's millisecond precision.
-func TestGeneratedWireValues(t *testing.T) {
-	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	goTool := filepath.Join(runtime.GOROOT(), "bin", "go")
-	if _, err := os.Stat(goTool); err != nil {
-		t.Skip("Go toolchain unavailable")
-	}
-	requireTools(t, "gcc", "g++", "node", "python3", "java")
-	dir := t.TempDir()
-	write(t, filepath.Join(dir, "model.go"), modelSource)
-	generate(t, parse(t, filepath.Join(dir, "model.go")))
-	for _, ext := range []string{"c", "cpp", "js", "py", "java"} {
-		data, err := os.ReadFile(filepath.Join(root, "testdata", "conformance", "values", "value."+ext))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "value."+ext), data, 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	jsRuntime, err := os.ReadFile(filepath.Join(root, "std", "javascript", "std.js"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "std.js"), jsRuntime, 0644); err != nil {
-		t.Fatal(err)
-	}
-	pyRuntime, err := os.ReadFile(filepath.Join(root, "std", "python", "bstd.py"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "bstd.py"), pyRuntime, 0644); err != nil {
-		t.Fatal(err)
-	}
-	goDir := filepath.Join(dir, "gopkg")
-	if err := os.Mkdir(goDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	for _, file := range []string{"model.go", "model_benc.go", "value_test.go"} {
-		var data []byte
-		if file == "value_test.go" {
-			data, err = os.ReadFile(filepath.Join(root, "testdata", "conformance", "values", file))
-		} else {
-			data, err = os.ReadFile(filepath.Join(dir, file))
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(goDir, file), data, 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module generated\n\ngo 1.25.6\nrequire github.com/banditmoscow1337/benc/v2 v2.0.0\nreplace github.com/banditmoscow1337/benc/v2 => %s\n", root))
-	goOutput := run(t, dir, goTool, "test", "-mod=mod", "-run", "TestWireValue", "-v", "./gopkg")
-	var want string
-	for _, line := range strings.Split(goOutput, "\n") {
-		if strings.HasPrefix(line, "WIRE=") {
-			want = strings.TrimPrefix(line, "WIRE=")
-		}
-	}
-	if want == "" {
-		t.Fatalf("Go reference emitted no wire: %s", goOutput)
-	}
-	run(t, dir, "gcc", "-std=c17", "-Wall", "-Wextra", "-Werror", "-DBSTD_IMPLEMENTATION", "-x", "c", "-c", filepath.Join(root, "std", "c", "benc.h"), "-o", "bstd.o")
-	run(t, dir, "gcc", "-std=c17", "-Wall", "-Wextra", "-Werror", "-I"+filepath.Join(root, "std", "c"), "model_benc.c", "value.c", "bstd.o", "-o", "value-c")
-	run(t, dir, "g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I"+filepath.Join(root, "std", "c++"), "value.cpp", "-o", "value-cpp")
-	javaSources := []string{"com.sun.tools.javac.Main", "-d", dir}
-	for _, file := range []string{"Bstd.java", "BencException.java", "BencBufferTooSmallException.java", "BencOverflowException.java"} {
-		javaSources = append(javaSources, filepath.Join(root, "std", "java", "src", "main", "java", "main", "com", "benc", file))
-	}
-	javaSources = append(javaSources, "model_benc.java", "value.java")
-	run(t, dir, "java", javaSources...)
-	for name, got := range map[string]string{
-		"C":      run(t, dir, filepath.Join(dir, "value-c")),
-		"C++":    run(t, dir, filepath.Join(dir, "value-cpp")),
-		"JS":     run(t, dir, "node", "value.js"),
-		"Python": run(t, dir, "python3", "value.py"),
-		"Java":   run(t, dir, "java", "-cp", dir, "BencValue"),
-	} {
-		if strings.TrimSpace(got) != want {
-			t.Errorf("%s wire %q; Go wire %q", name, strings.TrimSpace(got), want)
-		}
 	}
 }
 

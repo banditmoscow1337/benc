@@ -36,7 +36,7 @@ func main() {
 		return
 	}
 	if *listFlag {
-		fmt.Println("Parsers: .go, .c, .h, .cpp, .hpp, .js, .ts, .py, .rs, .java, .kt, .cs, .swift, .scala\nGenerators: go, js, ts, py, rs, java, kt, cs, swift, scala, c, cpp\nRun go test ./... and the generated native smoke workflow for compiler and wire validation.")
+		fmt.Println("Parsers: .go, .c, .h, .cpp, .hpp, .js, .ts, .py, .rs, .java, .kt, .cs, .swift, .scala\nGenerators: go, js, ts, py, rs, java, kt, cs, swift, scala, c, cpp\nRun go test ./... for Go AST checks and (cd conformance && go test ./...) for cross-language runtime and wire validation.")
 		return
 	}
 

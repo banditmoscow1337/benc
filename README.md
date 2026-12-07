@@ -4,7 +4,7 @@
 
 This project is a fork of [deneonet/benc](https://github.com/deneonet/benc). Its generator parses language declarations into **Go AST** (`go/ast`) and generates source for a requested target from that AST. There is no separate schema or IDL.
 
-The CLI has parsers and generators for Go, C, C++, JavaScript, TypeScript, Python, Rust, Java, Kotlin, C#, Swift and Scala. Its pipeline tests compare Go AST types for all 12 source languages, generate all 12 targets, and compile/run Go, C, C++, JavaScript, Python and Java outputs. [Native smoke CI](.github/workflows/generated-native.yml) compiles/runs Rust, Kotlin, C#, Swift and Scala and typechecks TypeScript for every source language. See the [supported AST subset](spec/ast-mapping.md), [wire v1](spec/wire-v1.md), [compatibility and release gates](spec/compatibility.md), and [migration guide](MIGRATION.md).
+The CLI has parsers and generators for Go, C, C++, JavaScript, TypeScript, Python, Rust, Java, Kotlin, C#, Swift and Scala. Root `go test ./...` verifies Go AST parity and deterministic generation across all 12 source languages, while the unified [`conformance/`](conformance/README.md) Go module runs all runtime unit tests, C/C++ sanitizers, package smoke tests, release metadata checks, and the full 12×12 source → target wire matrix. See the [supported AST subset](spec/ast-mapping.md), [wire v1](spec/wire-v1.md), [compatibility and release gates](spec/compatibility.md), and [migration guide](MIGRATION.md).
 
 ## Getting Started
 
@@ -52,7 +52,8 @@ Run the [executable examples](examples/README.md) to generate and execute a cons
 
 -   **`cmd/`**: CLI and parsers/generators feeding one Go AST.
 -   **`std/`**: Language runtime implementations; their conformance is tracked separately from parser and generator availability.
--   **`testdata/conformance/`**: Independent wire vectors and equivalent source declarations for parser comparison.
+-   **`conformance/`**: Unified Go test module for runtime suites, sanitizers, package smoke checks, release metadata, and the 12×12 wire matrix.
+-   **`testdata/conformance/`**: Independent wire vectors, source declarations, and per-language value fixtures.
 -   **`spec/`**: Wire v1 and Go AST mapping rules.
     
 
