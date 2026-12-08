@@ -256,4 +256,25 @@ func TestDecodeDepthBudget(t *testing.T) {
 	if n, _, err := UnmarshalPointerWithDepth(0, deep, budget, read); n != 0 || !errors.Is(err, ErrDecodeLimit) {
 		t.Fatalf("deep unmarshal: offset=%d error=%v", n, err)
 	}
+
+	var stackDepth DecodeDepth
+	InitDecodeDepth(&stackDepth, 2)
+	arrWire := make([]byte, SizeArray([]int32{10, -20}, SizeInt32))
+	MarshalArray(0, arrWire, []int32{10, -20}, MarshalInt32)
+	var dst [2]int32
+	n, err := UnmarshalArrayWithDepth(0, arrWire, &stackDepth, dst[:], func(n int, b []byte, _ *DecodeDepth) (int, int32, error) {
+		return UnmarshalInt32(n, b)
+	})
+	if err != nil || n != len(arrWire) || dst != [2]int32{10, -20} {
+		t.Fatalf("UnmarshalArrayWithDepth = (%d, %v, %v), want (%d, nil, [10 -20])", n, dst, err, len(arrWire))
+	}
+	var sliceDepth DecodeDepth
+	InitDecodeDepth(&sliceDepth, 1)
+	if n, _, err := UnmarshalSliceWithDepth(0, []byte{1, 1, 0, 0, 0, 1, 1, 1, 1}, &sliceDepth, func(n int, b []byte, d *DecodeDepth) (int, []byte, error) {
+		return UnmarshalSliceWithDepth(n, b, d, func(n int, b []byte, _ *DecodeDepth) (int, byte, error) {
+			return UnmarshalByte(n, b)
+		})
+	}); n != 0 || !errors.Is(err, ErrDecodeLimit) {
+		t.Fatalf("nested UnmarshalSliceWithDepth with depth 1: (%d, %v), want ErrDecodeLimit", n, err)
+	}
 }

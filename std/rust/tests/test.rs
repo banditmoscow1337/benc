@@ -466,4 +466,42 @@ fn strict_wire_budget_and_cursor() {
     cursor = &duplicate;
     assert_eq!(unmarshal_map(&mut cursor, unmarshal_u8, unmarshal_u8), Err(Error::DuplicateKey));
     assert_eq!(cursor, &duplicate);
+
+    let mut arr_buf = vec![0u8; 8];
+    {
+        let mut writer = arr_buf.as_mut_slice();
+        marshal_array(&[10i32, -20], &mut writer, |v, w| marshal_i32(*v, w)).unwrap();
+    }
+    let mut dst = [0i32; 2];
+    let mut depth = DecodeDepth::new(2);
+    let mut r = arr_buf.as_slice();
+    unmarshal_array_into_with_depth(&mut r, &mut dst, &mut depth, |cur, _| unmarshal_i32(cur)).unwrap();
+    assert!(r.is_empty());
+    assert_eq!(dst, [10, -20]);
+
+    let mut trunc_dst = [99i32; 2];
+    let mut trunc_r = &arr_buf[..6];
+    let orig_trunc = trunc_r;
+    assert_eq!(
+        unmarshal_array_into_with_depth(&mut trunc_r, &mut trunc_dst, &mut depth, |cur, _| unmarshal_i32(cur)),
+        Err(Error::BufferTooSmall)
+    );
+    assert_eq!(trunc_r, orig_trunc);
+
+    let mut zero_depth = DecodeDepth::new(1);
+    let mut nested_dst = [Vec::<u8>::new(); 1];
+    let nested_wire = [0u8, 1, 1, 1, 1];
+    let mut nested_r = nested_wire.as_slice();
+    assert_eq!(
+        unmarshal_array_into_with_depth(&mut nested_r, &mut nested_dst, &mut zero_depth, |cur, d| {
+            unmarshal_slice_with_depth(cur, d, |c, _| unmarshal_u8(c))
+        }),
+        Err(Error::DecodeLimit)
+    );
+    assert_eq!(nested_r, nested_wire.as_slice());
+
+    let mut plain_dst = [0i32; 2];
+    let mut plain_r = arr_buf.as_slice();
+    unmarshal_array_into(&mut plain_r, &mut plain_dst, unmarshal_i32).unwrap();
+    assert_eq!(plain_dst, [10, -20]);
 }

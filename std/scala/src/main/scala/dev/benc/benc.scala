@@ -26,6 +26,22 @@ object BstdError:
   final case class InvalidData(details: String) extends BstdError:
     def message = s"Invalid data format: $details"
 
+  /** Signals that a decode resource limit (bytes, elements, or nesting depth) was exceeded. */
+  case object DecodeLimit extends BstdError:
+    val message = "Decode resource limit exceeded."
+
+/** Per-operation recursion budget for nested composite decoders. */
+final class DecodeDepth(val maxDepth: Int = Bstd.MaxDecodeDepth):
+  require(maxDepth > 0, "benc: decode depth must be positive")
+  private var depth: Int = 0
+  private[benc] def enter(): Either[BstdError, Unit] =
+    if depth >= maxDepth then Left(BstdError.DecodeLimit)
+    else
+      depth += 1
+      Right(())
+  private[benc] def leave(): Unit =
+    if depth > 0 then depth -= 1
+
 // --- Type Aliases for Readability ---
 
 /** A standard result for a `read` operation. It's either an error or a tuple of (newOffset, decodedValue). */
@@ -50,9 +66,17 @@ trait Benc[A]:
 
   /** Reads a value from a byte array at a given offset. */
   def read(offset: Int, buffer: Array[Byte]): ReadResult[A]
+
+  /** Reads a value from a byte array at a given offset using a shared depth budget. */
+  def readWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth): ReadResult[A] =
+    if depth == null then Left(BstdError.DecodeLimit) else read(offset, buffer)
   
   /** Skips past a value in a byte array, returning the new offset after it. */
   def skip(offset: Int, buffer: Array[Byte]): SkipResult
+
+  /** Skips past a value in a byte array using a shared depth budget. */
+  def skipWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth): SkipResult =
+    if depth == null then Left(BstdError.DecodeLimit) else skip(offset, buffer)
 
 object Benc:
   /** A convenient way to get the `Benc` instance for a type `A` (e.g., `Benc[Int]`). */
@@ -63,8 +87,9 @@ object Benc:
  */
 object Bstd:
   private val CollectionTerminator: Array[Byte] = Array(1, 1, 1, 1)
-  private val MaxDecodeBytes = 64 * 1024 * 1024
-  private val MaxDecodeElements = 1_048_576
+  val MaxDecodeBytes = 64 * 1024 * 1024
+  val MaxDecodeElements = 1_048_576
+  val MaxDecodeDepth = 128
 
   private def validRange(offset: Int, buffer: Array[Byte], size: Int): Boolean =
     offset >= 0 && offset <= buffer.length && size >= 0 && size <= buffer.length - offset
@@ -76,8 +101,11 @@ object Bstd:
 
   private def checkedCount(n: Long, offset: Int, buffer: Array[Byte], minimum: Int = 1): Either[BstdError, Int] =
     if java.lang.Long.compareUnsigned(n, MaxDecodeElements.toLong) > 0 then Left(BstdError.VarIntOverflow)
-    else if !validRange(offset, buffer, 0) || n > (buffer.length - offset) / minimum then Left(BstdError.BufferTooSmall(n.toInt, buffer.length - offset))
+    else if !validRange(offset, buffer, CollectionTerminator.length) || n > (buffer.length - offset - CollectionTerminator.length) / minimum then Left(BstdError.BufferTooSmall(n.toInt, buffer.length - offset))
     else Right(n.toInt)
+
+  private def validProgress(before: Int, after: Int, buffer: Array[Byte]): Boolean =
+    after > before && after <= buffer.length
 
   private def decodeUtf8(buffer: Array[Byte], offset: Int, length: Int): Either[BstdError, String] =
     try Right(StandardCharsets.UTF_8.newDecoder()
@@ -356,23 +384,31 @@ object Bstd:
           checkedCount(rawCount, offsetAfterCount, buffer).flatMap(elementCount =>
             readElements(offsetAfterCount, elementCount, buffer, new ArrayBuffer[A]()))
         }
+      override def readWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth): ReadResult[Seq[A]] =
+        readSeqWithDepth(offset, buffer, depth)((off, buf, d) => bencA.readWithDepth(off, buf, d))
       def skip(offset: Int, buffer: Array[Byte]): SkipResult =
         readVarUInt(offset, buffer).flatMap { case (offsetAfterCount, rawCount) =>
           checkedCount(rawCount, offsetAfterCount, buffer).flatMap(elementCount =>
             skipElements(offsetAfterCount, elementCount, buffer))
         }
+      override def skipWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth): SkipResult =
+        skipSeqWithDepth(offset, buffer, depth)((off, buf, d) => bencA.skipWithDepth(off, buf, d))
       
       @tailrec private def readElements(offset: Int, remaining: Int, buffer: Array[Byte], acc: ArrayBuffer[A]): ReadResult[Seq[A]] =
         if remaining == 0 then checkTerminator(offset, buffer).map(finalOffset => (finalOffset, acc.toSeq))
         else bencA.read(offset, buffer) match
           case Left(err) => Left(err)
-          case Right((newOffset, value)) => readElements(newOffset, remaining - 1, buffer, acc.addOne(value))
+          case Right((newOffset, value)) =>
+            if !validProgress(offset, newOffset, buffer) then Left(BstdError.InvalidData("decoder did not advance cursor"))
+            else readElements(newOffset, remaining - 1, buffer, acc.addOne(value))
       
       @tailrec private def skipElements(offset: Int, remaining: Int, buffer: Array[Byte]): SkipResult =
         if remaining == 0 then checkTerminator(offset, buffer)
         else bencA.skip(offset, buffer) match
           case Left(err) => Left(err)
-          case Right(newOffset) => skipElements(newOffset, remaining - 1, buffer)
+          case Right(newOffset) =>
+            if !validProgress(offset, newOffset, buffer) then Left(BstdError.InvalidData("skipper did not advance cursor"))
+            else skipElements(newOffset, remaining - 1, buffer)
         
     given[K, V](using bencK: Benc[K], bencV: Benc[V]): Benc[Map[K, V]] with
       def size(value: Map[K, V]): Int =
@@ -390,17 +426,29 @@ object Bstd:
           checkedCount(rawCount, offsetAfterCount, buffer, 2).flatMap(pairCount =>
             readPairs(offsetAfterCount, pairCount, buffer, Map.empty))
         }
+      override def readWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth): ReadResult[Map[K, V]] =
+        readMapWithDepth(offset, buffer, depth)(
+          (off, buf, d) => bencK.readWithDepth(off, buf, d),
+          (off, buf, d) => bencV.readWithDepth(off, buf, d),
+        )
       def skip(offset: Int, buffer: Array[Byte]): SkipResult =
         readVarUInt(offset, buffer).flatMap { case (offsetAfterCount, rawCount) =>
           checkedCount(rawCount, offsetAfterCount, buffer, 2).flatMap(pairCount =>
             skipPairs(offsetAfterCount, pairCount, buffer))
         }
+      override def skipWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth): SkipResult =
+        skipMapWithDepth(offset, buffer, depth)(
+          (off, buf, d) => bencK.skipWithDepth(off, buf, d),
+          (off, buf, d) => bencV.skipWithDepth(off, buf, d),
+        )
       
       @tailrec private def readPairs(offset: Int, remaining: Int, buffer: Array[Byte], acc: Map[K, V]): ReadResult[Map[K, V]] =
         if remaining == 0 then checkTerminator(offset, buffer).map(finalOffset => (finalOffset, acc))
         else (for {
             (offsetAfterKey, key)     <- bencK.read(offset, buffer)
+            _                         <- if validProgress(offset, offsetAfterKey, buffer) then Right(()) else Left(BstdError.InvalidData("key decoder did not advance cursor"))
             (offsetAfterValue, value) <- bencV.read(offsetAfterKey, buffer)
+            _                         <- if validProgress(offsetAfterKey, offsetAfterValue, buffer) then Right(()) else Left(BstdError.InvalidData("value decoder did not advance cursor"))
           } yield (offsetAfterValue, key -> value)) match
           case Left(err) => Left(err)
           case Right((newOffset, pair)) =>
@@ -411,7 +459,9 @@ object Bstd:
         if remaining == 0 then checkTerminator(offset, buffer)
         else (for {
             offsetAfterKey   <- bencK.skip(offset, buffer)
+            _                <- if validProgress(offset, offsetAfterKey, buffer) then Right(()) else Left(BstdError.InvalidData("key skipper did not advance cursor"))
             offsetAfterValue <- bencV.skip(offsetAfterKey, buffer)
+            _                <- if validProgress(offsetAfterKey, offsetAfterValue, buffer) then Right(()) else Left(BstdError.InvalidData("value skipper did not advance cursor"))
           } yield offsetAfterValue) match
           case Left(err) => Left(err)
           case Right(newOffset) => skipPairs(newOffset, remaining - 1, buffer)
@@ -425,11 +475,286 @@ object Bstd:
         case None    => bencBool.write(offset, buffer, false)
       def read(offset: Int, buffer: Array[Byte]): ReadResult[Option[A]] =
         bencBool.read(offset, buffer).flatMap {
-          case (offsetAfterFlag, true)  => bencA.read(offsetAfterFlag, buffer).map { case (finalOffset, v) => (finalOffset, Some(v)) }
+          case (offsetAfterFlag, true)  => bencA.read(offsetAfterFlag, buffer).flatMap { case (finalOffset, v) =>
+            if validProgress(offsetAfterFlag, finalOffset, buffer) then Right((finalOffset, Some(v)))
+            else Left(BstdError.InvalidData("pointer decoder did not advance cursor"))
+          }
           case (offsetAfterFlag, false) => Right((offsetAfterFlag, None))
         }
+      override def readWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth): ReadResult[Option[A]] =
+        readOptionWithDepth(offset, buffer, depth)((off, buf, d) => bencA.readWithDepth(off, buf, d))
       def skip(offset: Int, buffer: Array[Byte]): SkipResult =
         bencBool.read(offset, buffer).flatMap {
-          case (offsetAfterFlag, true)  => bencA.skip(offsetAfterFlag, buffer)
+          case (offsetAfterFlag, true)  => bencA.skip(offsetAfterFlag, buffer).flatMap { finalOffset =>
+            if validProgress(offsetAfterFlag, finalOffset, buffer) then Right(finalOffset)
+            else Left(BstdError.InvalidData("pointer skipper did not advance cursor"))
+          }
           case (offsetAfterFlag, false) => Right(offsetAfterFlag)
         }
+      override def skipWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth): SkipResult =
+        skipOptionWithDepth(offset, buffer, depth)((off, buf, d) => bencA.skipWithDepth(off, buf, d))
+
+  // --- Fixed-size Array ([N]T) & Byte Array ([N]byte) Helpers ---
+
+  def sizeFixedArray[A](values: Seq[A])(using bencA: Benc[A]): Int =
+    values.map(bencA.size).sum
+
+  def writeFixedArray[A](offset: Int, buffer: Array[Byte], values: Seq[A])(using bencA: Benc[A]): Int =
+    var currentOffset = offset
+    values.foreach(v => currentOffset = bencA.write(currentOffset, buffer, v))
+    currentOffset
+
+  def readFixedArray[A](offset: Int, buffer: Array[Byte], count: Int)(using bencA: Benc[A]): ReadResult[Seq[A]] =
+    if count < 0 || count > MaxDecodeElements then Left(BstdError.DecodeLimit)
+    else if !validRange(offset, buffer, 0) || count > buffer.length - offset then Left(BstdError.BufferTooSmall(count, buffer.length - offset))
+    else
+      val acc = new ArrayBuffer[A](count)
+      var currentOffset = offset
+      var error: Option[BstdError] = None
+      var i = 0
+      while i < count && error.isEmpty do
+        bencA.read(currentOffset, buffer) match
+          case Left(err) => error = Some(err)
+          case Right((nextOffset, value)) =>
+            if !validProgress(currentOffset, nextOffset, buffer) then
+              error = Some(BstdError.InvalidData("array decoder did not advance cursor"))
+            else
+              acc.addOne(value)
+              currentOffset = nextOffset
+        i += 1
+      error.toLeft((currentOffset, acc.toSeq))
+
+  def skipFixedArray[A](offset: Int, buffer: Array[Byte], count: Int)(using bencA: Benc[A]): SkipResult =
+    if count < 0 || count > MaxDecodeElements then Left(BstdError.DecodeLimit)
+    else if !validRange(offset, buffer, 0) || count > buffer.length - offset then Left(BstdError.BufferTooSmall(count, buffer.length - offset))
+    else
+      var currentOffset = offset
+      var error: Option[BstdError] = None
+      var i = 0
+      while i < count && error.isEmpty do
+        bencA.skip(currentOffset, buffer) match
+          case Left(err) => error = Some(err)
+          case Right(nextOffset) =>
+            if !validProgress(currentOffset, nextOffset, buffer) then
+              error = Some(BstdError.InvalidData("array skipper did not advance cursor"))
+            else
+              currentOffset = nextOffset
+        i += 1
+      error.toLeft(currentOffset)
+
+  def sizeByteArray(length: Int): Int = length
+
+  def writeByteArray(offset: Int, buffer: Array[Byte], src: Array[Byte]): Int =
+    System.arraycopy(src, 0, buffer, offset, src.length)
+    offset + src.length
+
+  def readByteArray(offset: Int, buffer: Array[Byte], length: Int): ReadResult[Array[Byte]] =
+    if length < 0 || length > MaxDecodeBytes then Left(BstdError.DecodeLimit)
+    else if !validRange(offset, buffer, length) then Left(BstdError.BufferTooSmall(length, buffer.length - offset))
+    else Right((offset + length, buffer.slice(offset, offset + length)))
+
+  def skipByteArray(offset: Int, buffer: Array[Byte], length: Int): SkipResult =
+    if length < 0 || length > MaxDecodeBytes then Left(BstdError.DecodeLimit)
+    else if !validRange(offset, buffer, length) then Left(BstdError.BufferTooSmall(length, buffer.length - offset))
+    else Right(offset + length)
+
+  // --- Depth-Aware Composite Decoders ---
+
+  private def withDepth[R](depth: DecodeDepth)(f: => Either[BstdError, R]): Either[BstdError, R] =
+    if depth == null then Left(BstdError.DecodeLimit)
+    else
+      depth.enter() match
+        case Left(err) => Left(err)
+        case Right(_) =>
+          try f
+          finally depth.leave()
+
+  private def verifyTerminator(offset: Int, buffer: Array[Byte]): SkipResult =
+    val end = offset + CollectionTerminator.length
+    if !validRange(offset, buffer, CollectionTerminator.length) then Left(BstdError.BufferTooSmall(end, buffer.length))
+    else if buffer.view.slice(offset, end).sameElements(CollectionTerminator) then Right(end)
+    else Left(BstdError.InvalidData("Collection terminator not found or malformed."))
+
+  def readSeqWithDepth[A](offset: Int, buffer: Array[Byte], depth: DecodeDepth)(readElement: (Int, Array[Byte], DecodeDepth) => ReadResult[A]): ReadResult[Seq[A]] =
+    withDepth(depth) {
+      readVarUInt(offset, buffer).flatMap { case (afterCount, rawCount) =>
+        checkedCount(rawCount, afterCount, buffer).flatMap { count =>
+          val acc = new ArrayBuffer[A](count)
+          var cur = afterCount
+          var error: Option[BstdError] = None
+          var i = 0
+          while i < count && error.isEmpty do
+            readElement(cur, buffer, depth) match
+              case Left(err) => error = Some(err)
+              case Right((next, value)) =>
+                if !validProgress(cur, next, buffer) then
+                  error = Some(BstdError.InvalidData("decoder did not advance cursor"))
+                else
+                  acc.addOne(value)
+                  cur = next
+            i += 1
+          error match
+            case Some(err) => Left(err)
+            case None      => verifyTerminator(cur, buffer).map(end => (end, acc.toSeq))
+        }
+      }
+    }
+
+  def skipSeqWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth)(skipElement: (Int, Array[Byte], DecodeDepth) => SkipResult): SkipResult =
+    withDepth(depth) {
+      readVarUInt(offset, buffer).flatMap { case (afterCount, rawCount) =>
+        checkedCount(rawCount, afterCount, buffer).flatMap { count =>
+          var cur = afterCount
+          var error: Option[BstdError] = None
+          var i = 0
+          while i < count && error.isEmpty do
+            skipElement(cur, buffer, depth) match
+              case Left(err) => error = Some(err)
+              case Right(next) =>
+                if !validProgress(cur, next, buffer) then
+                  error = Some(BstdError.InvalidData("skipper did not advance cursor"))
+                else
+                  cur = next
+            i += 1
+          error match
+            case Some(err) => Left(err)
+            case None      => verifyTerminator(cur, buffer)
+        }
+      }
+    }
+
+  def readMapWithDepth[K, V](offset: Int, buffer: Array[Byte], depth: DecodeDepth)(
+    readKey: (Int, Array[Byte], DecodeDepth) => ReadResult[K],
+    readValue: (Int, Array[Byte], DecodeDepth) => ReadResult[V],
+  ): ReadResult[Map[K, V]] =
+    withDepth(depth) {
+      readVarUInt(offset, buffer).flatMap { case (afterCount, rawCount) =>
+        checkedCount(rawCount, afterCount, buffer, 2).flatMap { count =>
+          var acc = Map.empty[K, V]
+          var cur = afterCount
+          var error: Option[BstdError] = None
+          var i = 0
+          while i < count && error.isEmpty do
+            readKey(cur, buffer, depth) match
+              case Left(err) => error = Some(err)
+              case Right((afterKey, k)) =>
+                if !validProgress(cur, afterKey, buffer) then
+                  error = Some(BstdError.InvalidData("key decoder did not advance cursor"))
+                else
+                  readValue(afterKey, buffer, depth) match
+                    case Left(err) => error = Some(err)
+                    case Right((afterVal, v)) =>
+                      if !validProgress(afterKey, afterVal, buffer) then
+                        error = Some(BstdError.InvalidData("value decoder did not advance cursor"))
+                      else if acc.contains(k) then
+                        error = Some(BstdError.InvalidData("duplicate map key"))
+                      else
+                        acc = acc + (k -> v)
+                        cur = afterVal
+            i += 1
+          error match
+            case Some(err) => Left(err)
+            case None      => verifyTerminator(cur, buffer).map(end => (end, acc))
+        }
+      }
+    }
+
+  def skipMapWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth)(
+    skipKey: (Int, Array[Byte], DecodeDepth) => SkipResult,
+    skipValue: (Int, Array[Byte], DecodeDepth) => SkipResult,
+  ): SkipResult =
+    withDepth(depth) {
+      readVarUInt(offset, buffer).flatMap { case (afterCount, rawCount) =>
+        checkedCount(rawCount, afterCount, buffer, 2).flatMap { count =>
+          var cur = afterCount
+          var error: Option[BstdError] = None
+          var i = 0
+          while i < count && error.isEmpty do
+            skipKey(cur, buffer, depth) match
+              case Left(err) => error = Some(err)
+              case Right(afterKey) =>
+                if !validProgress(cur, afterKey, buffer) then
+                  error = Some(BstdError.InvalidData("key skipper did not advance cursor"))
+                else
+                  skipValue(afterKey, buffer, depth) match
+                    case Left(err) => error = Some(err)
+                    case Right(afterVal) =>
+                      if !validProgress(afterKey, afterVal, buffer) then
+                        error = Some(BstdError.InvalidData("value skipper did not advance cursor"))
+                      else
+                        cur = afterVal
+            i += 1
+          error match
+            case Some(err) => Left(err)
+            case None      => verifyTerminator(cur, buffer)
+        }
+      }
+    }
+
+  def readOptionWithDepth[A](offset: Int, buffer: Array[Byte], depth: DecodeDepth)(readElement: (Int, Array[Byte], DecodeDepth) => ReadResult[A]): ReadResult[Option[A]] =
+    import instances.given
+    withDepth(depth) {
+      Benc[Boolean].read(offset, buffer).flatMap {
+        case (afterFlag, false) => Right((afterFlag, None))
+        case (afterFlag, true) =>
+          readElement(afterFlag, buffer, depth).flatMap { case (end, v) =>
+            if validProgress(afterFlag, end, buffer) then Right((end, Some(v)))
+            else Left(BstdError.InvalidData("pointer decoder did not advance cursor"))
+          }
+      }
+    }
+
+  def skipOptionWithDepth(offset: Int, buffer: Array[Byte], depth: DecodeDepth)(skipElement: (Int, Array[Byte], DecodeDepth) => SkipResult): SkipResult =
+    import instances.given
+    withDepth(depth) {
+      Benc[Boolean].read(offset, buffer).flatMap {
+        case (afterFlag, false) => Right(afterFlag)
+        case (afterFlag, true) =>
+          skipElement(afterFlag, buffer, depth).flatMap { end =>
+            if validProgress(afterFlag, end, buffer) then Right(end)
+            else Left(BstdError.InvalidData("pointer skipper did not advance cursor"))
+          }
+      }
+    }
+
+  def readFixedArrayWithDepth[A](offset: Int, buffer: Array[Byte], count: Int, depth: DecodeDepth)(readElement: (Int, Array[Byte], DecodeDepth) => ReadResult[A]): ReadResult[Seq[A]] =
+    withDepth(depth) {
+      if count < 0 || count > MaxDecodeElements then Left(BstdError.DecodeLimit)
+      else if !validRange(offset, buffer, 0) || count > buffer.length - offset then Left(BstdError.BufferTooSmall(count, buffer.length - offset))
+      else
+        val acc = new ArrayBuffer[A](count)
+        var cur = offset
+        var error: Option[BstdError] = None
+        var i = 0
+        while i < count && error.isEmpty do
+          readElement(cur, buffer, depth) match
+            case Left(err) => error = Some(err)
+            case Right((next, value)) =>
+              if !validProgress(cur, next, buffer) then
+                error = Some(BstdError.InvalidData("array decoder did not advance cursor"))
+              else
+                acc.addOne(value)
+                cur = next
+          i += 1
+        error.toLeft((cur, acc.toSeq))
+    }
+
+  def skipFixedArrayWithDepth(offset: Int, buffer: Array[Byte], count: Int, depth: DecodeDepth)(skipElement: (Int, Array[Byte], DecodeDepth) => SkipResult): SkipResult =
+    withDepth(depth) {
+      if count < 0 || count > MaxDecodeElements then Left(BstdError.DecodeLimit)
+      else if !validRange(offset, buffer, 0) || count > buffer.length - offset then Left(BstdError.BufferTooSmall(count, buffer.length - offset))
+      else
+        var cur = offset
+        var error: Option[BstdError] = None
+        var i = 0
+        while i < count && error.isEmpty do
+          skipElement(cur, buffer, depth) match
+            case Left(err) => error = Some(err)
+            case Right(next) =>
+              if !validProgress(cur, next, buffer) then
+                error = Some(BstdError.InvalidData("array skipper did not advance cursor"))
+              else
+                cur = next
+          i += 1
+        error.toLeft(cur)
+    }

@@ -72,12 +72,56 @@ using Result = std::variant<UnmarshalResult<T>, Error>;
 using SkipResult = std::variant<std::size_t, Error>;
 
 
+inline constexpr std::size_t MAX_DECODE_BYTES = 64 * 1024 * 1024;
+inline constexpr std::size_t MAX_DECODE_ELEMENTS = 1'048'576;
+inline constexpr std::size_t MAX_DECODE_DEPTH = 128;
+
+/**
+ * @brief Per-operation recursion budget for nested composite decoders.
+ * Pass the same instance through every nested *_with_depth callback.
+ * Not safe to share across threads.
+ */
+class DecodeDepth {
+public:
+    explicit DecodeDepth(std::size_t max_depth = MAX_DECODE_DEPTH) : max_depth_(max_depth), depth_(0) {
+        if (max_depth == 0) {
+            throw std::invalid_argument("benc: decode depth must be positive");
+        }
+    }
+
+    bool enter() noexcept {
+        if (depth_ >= max_depth_) return false;
+        ++depth_;
+        return true;
+    }
+
+    void leave() noexcept {
+        if (depth_ > 0) --depth_;
+    }
+
+    struct Guard {
+        DecodeDepth* depth;
+        bool active;
+        explicit Guard(DecodeDepth& d) noexcept : depth(&d), active(d.enter()) {}
+        ~Guard() { if (active) depth->leave(); }
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
+    };
+
+private:
+    std::size_t max_depth_;
+    std::size_t depth_;
+};
+
 // --- Implementation Details ---
 namespace detail {
 constexpr std::size_t MAX_DECODE_ELEMENTS = 1'048'576;
 constexpr std::size_t MAX_DECODE_BYTES = 64 * 1024 * 1024;
 inline bool has_bytes(std::span<const std::byte> b, std::size_t n, std::size_t amount) noexcept {
     return n <= b.size() && amount <= b.size() - n;
+}
+inline bool valid_progress(std::size_t before, std::size_t after, std::size_t buf_size) noexcept {
+    return after > before && after <= buf_size;
 }
 inline Error check_terminator(std::span<const std::byte> b, std::size_t n) noexcept {
     if (!has_bytes(b, n, 4)) return Error::BufferTooSmall;
@@ -241,7 +285,7 @@ struct is_callable_with_args {
 
 #define BSTD_DEFINE_FIXED_TYPE_FUNCS(TypeName, CppType) \
     inline SkipResult skip_##TypeName(std::span<const std::byte> b, std::size_t n) noexcept { \
-        if (b.size() < n + sizeof(CppType)) return Error::BufferTooSmall; \
+        if (!detail::has_bytes(b, n, sizeof(CppType))) return Error::BufferTooSmall; \
         return n + sizeof(CppType); \
     } \
     constexpr std::size_t size_##TypeName() noexcept { return sizeof(CppType); } \
@@ -250,7 +294,7 @@ struct is_callable_with_args {
         return n + sizeof(CppType); \
     } \
     inline Result<CppType> unmarshal_##TypeName(std::span<const std::byte> b, std::size_t n) noexcept { \
-        if (b.size() < n + sizeof(CppType)) return Result<CppType>{Error::BufferTooSmall}; \
+        if (!detail::has_bytes(b, n, sizeof(CppType))) return Result<CppType>{Error::BufferTooSmall}; \
         return UnmarshalResult<CppType>{detail::decode_little_endian<CppType>(b, n), n + sizeof(CppType)}; \
     }
 
@@ -287,6 +331,10 @@ inline Result<bool> unmarshal_bool(std::span<const std::byte> b, std::size_t n) 
 // --- Varint Primitives (platform-dependent size) ---
 
 inline SkipResult skip_varint(std::span<const std::byte> b, std::size_t n) noexcept { return detail::skip_varint(b, n); }
+inline SkipResult skip_uint(std::span<const std::byte> b, std::size_t n) noexcept { return detail::skip_varint(b, n); }
+inline SkipResult skip_int(std::span<const std::byte> b, std::size_t n) noexcept { return detail::skip_varint(b, n); }
+inline SkipResult skip_uintptr(std::span<const std::byte> b, std::size_t n) noexcept { return detail::skip_varint(b, n); }
+inline SkipResult skip_intptr(std::span<const std::byte> b, std::size_t n) noexcept { return detail::skip_varint(b, n); }
 inline std::size_t size_uintptr(uintptr_t v) noexcept { return detail::size_uint_var(v); }
 inline std::size_t marshal_uintptr(std::span<std::byte> b, std::size_t n, uintptr_t v) noexcept { return detail::marshal_uint_var(b, n, v); }
 inline Result<uintptr_t> unmarshal_uintptr(std::span<const std::byte> b, std::size_t n) noexcept { return detail::unmarshal_uint_var(b, n); }
@@ -396,9 +444,11 @@ SkipResult skip_slice(std::span<const std::byte> b, std::size_t n, Skipper eleme
     if (!detail::has_bytes(b, n, 4) || len > b.size() - n - 4) return Error::BufferTooSmall;
 
     for (uintptr_t i = 0; i < len; ++i) {
+        std::size_t before = n;
         auto skip_res = element_skipper(b, n);
         if (auto* err = std::get_if<Error>(&skip_res)) return *err;
         n = std::get<std::size_t>(skip_res);
+        if (!detail::valid_progress(before, n, b.size())) return Error::InvalidData;
     }
     
     auto err = detail::check_terminator(b, n);
@@ -441,15 +491,18 @@ Result<std::vector<T>> unmarshal_slice(std::span<const std::byte> b, std::size_t
     if (auto* err = std::get_if<Error>(&len_res)) return *err;
     auto& [len, offset] = std::get<UnmarshalResult<uintptr_t>>(len_res);
     n = offset;
-    if (len > detail::MAX_DECODE_ELEMENTS) return Error::DecodeLimit;
+    if (len > detail::MAX_DECODE_ELEMENTS || (sizeof(T) != 0 && len > detail::MAX_DECODE_BYTES / sizeof(T))) return Error::DecodeLimit;
     if (!detail::has_bytes(b, n, 4) || len > b.size() - n - 4) return Error::BufferTooSmall;
 
     std::vector<T> ts;
+    ts.reserve(len);
 
     for (uintptr_t i = 0; i < len; ++i) {
+        std::size_t before = n;
         auto item_res = unmarshaler(b, n);
         if (auto* err = std::get_if<Error>(&item_res)) return *err;
         auto& [item, item_offset] = std::get<UnmarshalResult<T>>(item_res);
+        if (!detail::valid_progress(before, item_offset, b.size())) return Error::InvalidData;
         ts.push_back(std::move(item));
         n = item_offset;
     }
@@ -471,13 +524,17 @@ SkipResult skip_map(std::span<const std::byte> b, std::size_t n, KeySkipper key_
     if (!detail::has_bytes(b, n, 4) || len > (b.size() - n - 4) / 2) return Error::BufferTooSmall;
 
     for (uintptr_t i = 0; i < len; ++i) {
+        std::size_t before = n;
         auto key_skip_res = key_skipper(b, n);
         if (auto* err = std::get_if<Error>(&key_skip_res)) return *err;
         n = std::get<std::size_t>(key_skip_res);
+        if (!detail::valid_progress(before, n, b.size())) return Error::InvalidData;
 
+        before = n;
         auto val_skip_res = value_skipper(b, n);
         if (auto* err = std::get_if<Error>(&val_skip_res)) return *err;
         n = std::get<std::size_t>(val_skip_res);
+        if (!detail::valid_progress(before, n, b.size())) return Error::InvalidData;
     }
     
     auto err = detail::check_terminator(b, n);
@@ -521,19 +578,23 @@ Result<std::map<K, V>> unmarshal_map(std::span<const std::byte> b, std::size_t n
     if (auto* err = std::get_if<Error>(&len_res)) return *err;
     auto& [len, offset] = std::get<UnmarshalResult<uintptr_t>>(len_res);
     n = offset;
-    if (len > detail::MAX_DECODE_ELEMENTS) return Error::DecodeLimit;
+    if (len > detail::MAX_DECODE_ELEMENTS || len > detail::MAX_DECODE_BYTES / (sizeof(K) + sizeof(V) + 16)) return Error::DecodeLimit;
     if (!detail::has_bytes(b, n, 4) || len > (b.size() - n - 4) / 2) return Error::BufferTooSmall;
 
     std::map<K, V> m;
     for (uintptr_t i = 0; i < len; ++i) {
+        std::size_t before = n;
         auto key_res = k_unmarshaler(b, n);
         if (auto* err = std::get_if<Error>(&key_res)) return *err;
         auto& [key, key_offset] = std::get<UnmarshalResult<K>>(key_res);
+        if (!detail::valid_progress(before, key_offset, b.size())) return Error::InvalidData;
         n = key_offset;
 
+        before = n;
         auto val_res = v_unmarshaler(b, n);
         if (auto* err = std::get_if<Error>(&val_res)) return *err;
         auto& [val, val_offset] = std::get<UnmarshalResult<V>>(val_res);
+        if (!detail::valid_progress(before, val_offset, b.size())) return Error::InvalidData;
         n = val_offset;
         
         if (!m.emplace(std::move(key), std::move(val)).second) return Error::InvalidData;
@@ -601,9 +662,11 @@ Result<std::optional<T>> unmarshal_pointer(std::span<const std::byte> b, std::si
     n = offset;
 
     if (has_value) {
+        std::size_t before = n;
         auto item_res = unmarshaler(b, n);
         if (auto* err = std::get_if<Error>(&item_res)) return *err;
         auto& [item, item_offset] = std::get<UnmarshalResult<T>>(item_res);
+        if (!detail::valid_progress(before, item_offset, b.size())) return Error::InvalidData;
         return UnmarshalResult<std::optional<T>>{std::move(item), item_offset};
     } else {
         return UnmarshalResult<std::optional<T>>{std::nullopt, n};
@@ -619,11 +682,165 @@ SkipResult skip_pointer(std::span<const std::byte> b, std::size_t n, Skipper ski
     n = offset;
 
     if (has_value) {
-        return skipper(b, n);
+        std::size_t before = n;
+        auto res = skipper(b, n);
+        if (auto* err = std::get_if<Error>(&res)) return *err;
+        std::size_t after = std::get<std::size_t>(res);
+        if (!detail::valid_progress(before, after, b.size())) return Error::InvalidData;
+        return after;
     }
     return n;
 }
 
+
+
+// --- Fixed-size Array ([N]T) ---
+
+template<typename T, typename Sizer>
+std::size_t size_array(std::span<const T> arr, Sizer sizer) {
+    std::size_t s = 0;
+    for (const auto& t : arr) {
+        if constexpr (detail::is_callable_with_args<Sizer, const T&>::value) {
+            s += sizer(t);
+        } else {
+            s += sizer();
+        }
+    }
+    return s;
+}
+
+template<typename T, typename Marshaler>
+std::size_t marshal_array(std::span<std::byte> b, std::size_t n, std::span<const T> arr, Marshaler marshaler) {
+    for (const auto& t : arr) {
+        n = marshaler(b, n, t);
+    }
+    return n;
+}
+
+template<typename T, typename Unmarshaler>
+SkipResult unmarshal_array(std::span<const std::byte> b, std::size_t n, std::span<T> dst, Unmarshaler unmarshaler) {
+    if (!detail::has_bytes(b, n, 0)) return Error::BufferTooSmall;
+    if (dst.size() > detail::MAX_DECODE_ELEMENTS) return Error::DecodeLimit;
+    for (auto& slot : dst) {
+        std::size_t before = n;
+        auto item_res = unmarshaler(b, n);
+        if (auto* err = std::get_if<Error>(&item_res)) return *err;
+        auto& [item, item_offset] = std::get<UnmarshalResult<T>>(item_res);
+        if (!detail::valid_progress(before, item_offset, b.size())) return Error::InvalidData;
+        slot = std::move(item);
+        n = item_offset;
+    }
+    return n;
+}
+
+template<typename Skipper>
+SkipResult skip_array(std::span<const std::byte> b, std::size_t n, std::size_t count, Skipper skipper) {
+    if (!detail::has_bytes(b, n, 0)) return Error::BufferTooSmall;
+    if (count > detail::MAX_DECODE_ELEMENTS) return Error::DecodeLimit;
+    for (std::size_t i = 0; i < count; ++i) {
+        std::size_t before = n;
+        auto res = skipper(b, n);
+        if (auto* err = std::get_if<Error>(&res)) return *err;
+        n = std::get<std::size_t>(res);
+        if (!detail::valid_progress(before, n, b.size())) return Error::InvalidData;
+    }
+    return n;
+}
+
+// --- Fixed-size Byte Array ([N]byte) ---
+
+constexpr std::size_t size_byte_array(std::size_t len) noexcept { return len; }
+
+inline std::size_t marshal_byte_array(std::span<std::byte> b, std::size_t n, std::span<const std::byte> src) noexcept {
+    assert(b.size() >= n + src.size() && "marshal_byte_array: buffer too small");
+    if (!src.empty()) std::memcpy(b.data() + n, src.data(), src.size());
+    return n + src.size();
+}
+
+inline SkipResult unmarshal_byte_array(std::span<const std::byte> b, std::size_t n, std::span<std::byte> dst) noexcept {
+    if (!detail::has_bytes(b, n, dst.size())) return Error::BufferTooSmall;
+    if (!dst.empty()) std::memcpy(dst.data(), b.data() + n, dst.size());
+    return n + dst.size();
+}
+
+inline SkipResult skip_byte_array(std::span<const std::byte> b, std::size_t n, std::size_t len) noexcept {
+    if (!detail::has_bytes(b, n, len)) return Error::BufferTooSmall;
+    return n + len;
+}
+
+// --- Depth-Aware Composite Decoders ---
+
+template<typename Skipper>
+SkipResult skip_slice_with_depth(std::span<const std::byte> b, std::size_t n, DecodeDepth& depth, Skipper element_skipper) {
+    DecodeDepth::Guard guard(depth);
+    if (!guard.active) return Error::DecodeLimit;
+    return skip_slice(b, n, [&](std::span<const std::byte> buf, std::size_t off) {
+        return element_skipper(buf, off, depth);
+    });
+}
+
+template<typename T, typename Unmarshaler>
+Result<std::vector<T>> unmarshal_slice_with_depth(std::span<const std::byte> b, std::size_t n, DecodeDepth& depth, Unmarshaler unmarshaler) {
+    DecodeDepth::Guard guard(depth);
+    if (!guard.active) return Error::DecodeLimit;
+    return unmarshal_slice<T>(b, n, [&](std::span<const std::byte> buf, std::size_t off) {
+        return unmarshaler(buf, off, depth);
+    });
+}
+
+template<typename KeySkipper, typename ValueSkipper>
+SkipResult skip_map_with_depth(std::span<const std::byte> b, std::size_t n, DecodeDepth& depth, KeySkipper key_skipper, ValueSkipper value_skipper) {
+    DecodeDepth::Guard guard(depth);
+    if (!guard.active) return Error::DecodeLimit;
+    return skip_map(b, n,
+        [&](std::span<const std::byte> buf, std::size_t off) { return key_skipper(buf, off, depth); },
+        [&](std::span<const std::byte> buf, std::size_t off) { return value_skipper(buf, off, depth); });
+}
+
+template<typename K, typename V, typename KUnmarshaler, typename VUnmarshaler>
+Result<std::map<K, V>> unmarshal_map_with_depth(std::span<const std::byte> b, std::size_t n, DecodeDepth& depth, KUnmarshaler k_unmarshaler, VUnmarshaler v_unmarshaler) {
+    DecodeDepth::Guard guard(depth);
+    if (!guard.active) return Error::DecodeLimit;
+    return unmarshal_map<K, V>(b, n,
+        [&](std::span<const std::byte> buf, std::size_t off) { return k_unmarshaler(buf, off, depth); },
+        [&](std::span<const std::byte> buf, std::size_t off) { return v_unmarshaler(buf, off, depth); });
+}
+
+template<typename Skipper>
+SkipResult skip_pointer_with_depth(std::span<const std::byte> b, std::size_t n, DecodeDepth& depth, Skipper skipper) {
+    DecodeDepth::Guard guard(depth);
+    if (!guard.active) return Error::DecodeLimit;
+    return skip_pointer(b, n, [&](std::span<const std::byte> buf, std::size_t off) {
+        return skipper(buf, off, depth);
+    });
+}
+
+template<typename T, typename Unmarshaler>
+Result<std::optional<T>> unmarshal_pointer_with_depth(std::span<const std::byte> b, std::size_t n, DecodeDepth& depth, Unmarshaler unmarshaler) {
+    DecodeDepth::Guard guard(depth);
+    if (!guard.active) return Error::DecodeLimit;
+    return unmarshal_pointer<T>(b, n, [&](std::span<const std::byte> buf, std::size_t off) {
+        return unmarshaler(buf, off, depth);
+    });
+}
+
+template<typename Skipper>
+SkipResult skip_array_with_depth(std::span<const std::byte> b, std::size_t n, std::size_t count, DecodeDepth& depth, Skipper skipper) {
+    DecodeDepth::Guard guard(depth);
+    if (!guard.active) return Error::DecodeLimit;
+    return skip_array(b, n, count, [&](std::span<const std::byte> buf, std::size_t off) {
+        return skipper(buf, off, depth);
+    });
+}
+
+template<typename T, typename Unmarshaler>
+SkipResult unmarshal_array_with_depth(std::span<const std::byte> b, std::size_t n, std::span<T> dst, DecodeDepth& depth, Unmarshaler unmarshaler) {
+    DecodeDepth::Guard guard(depth);
+    if (!guard.active) return Error::DecodeLimit;
+    return unmarshal_array<T>(b, n, dst, [&](std::span<const std::byte> buf, std::size_t off) {
+        return unmarshaler(buf, off, depth);
+    });
+}
 
 } // namespace bstd
 

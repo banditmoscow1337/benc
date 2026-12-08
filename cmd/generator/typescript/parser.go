@@ -112,7 +112,7 @@ func Parse(ctx *common.Context) error {
 			continue
 		}
 		if strings.Contains(trimmed, "(") && strings.HasSuffix(trimmed, ";") {
-			if strings.HasPrefix(trimmed, "constructor(") || strings.HasPrefix(trimmed, "size(") || strings.HasPrefix(trimmed, "marshal(") || strings.HasPrefix(trimmed, "unmarshal(") {
+			if strings.HasPrefix(trimmed, "constructor(") || strings.HasPrefix(trimmed, "size(") || strings.HasPrefix(trimmed, "marshal(") || strings.HasPrefix(trimmed, "unmarshal(") || strings.HasPrefix(trimmed, "unmarshalWithDepth(") {
 				continue
 			}
 			return fmt.Errorf("%s:%d: unsupported method in %s", ctx.InputFile, line, current.Name.Name)

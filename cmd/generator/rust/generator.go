@@ -29,7 +29,8 @@ func (g *generator) Generate() error {
 			g.printf("#[derive(Debug, Clone, PartialEq, Default)]\npub struct %s(pub %s); // %s\n", name, g.rustType(m), g.ExprToString(m))
 			g.printf("impl %s {\n    pub fn size(&self) -> usize { %s }\n", name, g.sizeExpr(m, "&self.0"))
 			g.printf("    pub fn marshal(&self, writer: &mut &mut [u8]) -> benc::Result<()> { %s }\n", g.writeExpr(m, "&self.0", "writer"))
-			g.printf("    pub fn unmarshal(reader: &mut &[u8]) -> benc::Result<Self> { let mut cursor = *reader; let v = Self(%s?); *reader = cursor; Ok(v) }\n}\n\n", g.readExpr(m, "&mut cursor"))
+			g.printf("    pub fn unmarshal(reader: &mut &[u8]) -> benc::Result<Self> { let mut depth = benc::DecodeDepth::default(); Self::unmarshal_with_depth(reader, &mut depth) }\n")
+			g.printf("    pub fn unmarshal_with_depth(reader: &mut &[u8], depth: &mut benc::DecodeDepth) -> benc::Result<Self> { let _ = &mut *depth; let mut cursor = *reader; let v = Self(%s?); *reader = cursor; Ok(v) }\n}\n\n", g.readExpr(m, "&mut cursor", "depth"))
 			continue
 		}
 		g.printf("#[derive(Debug, Clone, PartialEq)]\npub struct %s {\n", name)
@@ -56,10 +57,10 @@ func (g *generator) Generate() error {
 				g.printf("        %s?;\n", g.writeExpr(f.Type, "&self."+id.Name, "writer"))
 			}
 		}
-		g.printf("        Ok(())\n    }\n    pub fn unmarshal(reader: &mut &[u8]) -> benc::Result<Self> {\n        let mut cursor = *reader;\n        let value = Self {\n")
+		g.printf("        Ok(())\n    }\n    pub fn unmarshal(reader: &mut &[u8]) -> benc::Result<Self> {\n        let mut depth = benc::DecodeDepth::default();\n        Self::unmarshal_with_depth(reader, &mut depth)\n    }\n    pub fn unmarshal_with_depth(reader: &mut &[u8], depth: &mut benc::DecodeDepth) -> benc::Result<Self> {\n        let _ = &mut *depth;\n        let mut cursor = *reader;\n        let value = Self {\n")
 		for _, f := range g.GetSupportedFields(ts) {
 			for _, id := range f.Names {
-				g.printf("            %s: %s?,\n", id.Name, g.readExpr(f.Type, "&mut cursor"))
+				g.printf("            %s: %s?,\n", id.Name, g.readExpr(f.Type, "&mut cursor", "depth"))
 			}
 		}
 		g.printf("        };\n        *reader = cursor;\n        Ok(value)\n    }\n}\n\n")
@@ -181,7 +182,10 @@ func (g *generator) sizeExpr(e ast.Expr, v string) string {
 		return fmt.Sprintf("benc::size_option(%s, |v| %s)", v, g.sizeExpr(t.X, "v"))
 	case *ast.ArrayType:
 		if t.Len != nil {
-			return fmt.Sprintf("(%s).iter().map(|v| %s).sum::<usize>()", v, g.sizeExpr(t.Elt, "v"))
+			if rustByte(t.Elt) {
+				return fmt.Sprintf("benc::size_byte_array(%s)", g.ExprToString(t.Len))
+			}
+			return fmt.Sprintf("benc::size_array(%s, |v| %s)", v, g.sizeExpr(t.Elt, "v"))
 		}
 		if rustByte(t.Elt) {
 			return fmt.Sprintf("benc::size_bytes(%s)", v)
@@ -208,7 +212,10 @@ func (g *generator) writeExpr(e ast.Expr, v, w string) string {
 		return fmt.Sprintf("benc::marshal_option(%s, %s, |v, w| %s)", v, w, g.writeExpr(t.X, "v", "w"))
 	case *ast.ArrayType:
 		if t.Len != nil {
-			return fmt.Sprintf("{ for v in (%s).iter() { %s?; } Ok::<(), benc::Error>(()) }", v, g.writeExpr(t.Elt, "v", w))
+			if rustByte(t.Elt) {
+				return fmt.Sprintf("benc::marshal_byte_array(%s, %s)", v, w)
+			}
+			return fmt.Sprintf("benc::marshal_array(%s, %s, |v, w| %s)", v, w, g.writeExpr(t.Elt, "v", "w"))
 		}
 		if rustByte(t.Elt) {
 			return fmt.Sprintf("benc::marshal_bytes(%s, %s)", v, w)
@@ -219,11 +226,11 @@ func (g *generator) writeExpr(e ast.Expr, v, w string) string {
 	}
 	return "Ok(())"
 }
-func (g *generator) readExpr(e ast.Expr, r string) string {
+func (g *generator) readExpr(e ast.Expr, r, d string) string {
 	switch t := e.(type) {
 	case *ast.Ident:
 		if _, ok := g.TypeSpecs[t.Name]; ok {
-			return fmt.Sprintf("%s::unmarshal(%s)", t.Name, r)
+			return fmt.Sprintf("%s::unmarshal_with_depth(%s, %s)", t.Name, r, d)
 		}
 		if t.Name == "string" {
 			return fmt.Sprintf("benc::unmarshal_string(%s).map(String::from)", r)
@@ -232,17 +239,20 @@ func (g *generator) readExpr(e ast.Expr, r string) string {
 	case *ast.SelectorExpr:
 		return fmt.Sprintf("benc::unmarshal_time(%s)", r)
 	case *ast.StarExpr:
-		return fmt.Sprintf("benc::unmarshal_option(%s, |r| %s)", r, g.readExpr(t.X, "r"))
+		return fmt.Sprintf("benc::unmarshal_option_with_depth(%s, %s, |r, d| { let _ = &mut *d; %s })", r, d, g.readExpr(t.X, "r", "d"))
 	case *ast.ArrayType:
 		if t.Len != nil {
-			return fmt.Sprintf("{ let mut values = Vec::new(); for _ in 0..%s { values.push(%s?); } values.try_into().map_err(|_| benc::Error::OutOfRange) }", g.ExprToString(t.Len), g.readExpr(t.Elt, r))
+			if rustByte(t.Elt) {
+				return fmt.Sprintf("{ let mut arr = [0u8; %s]; benc::unmarshal_byte_array(%s, &mut arr)?; Ok::<_, benc::Error>(arr) }", g.ExprToString(t.Len), r)
+			}
+			return fmt.Sprintf("{ let mut arr: [%s; %s] = std::array::from_fn(|_| %s); benc::unmarshal_array_into_with_depth(%s, &mut arr, %s, |r, d| { let _ = &mut *d; %s })?; Ok::<_, benc::Error>(arr) }", g.rustType(t.Elt), g.ExprToString(t.Len), g.defaultExpr(t.Elt), r, d, g.readExpr(t.Elt, "r", "d"))
 		}
 		if rustByte(t.Elt) {
 			return fmt.Sprintf("benc::unmarshal_bytes_copied(%s)", r)
 		}
-		return fmt.Sprintf("benc::unmarshal_slice(%s, |r| %s)", r, g.readExpr(t.Elt, "r"))
+		return fmt.Sprintf("benc::unmarshal_slice_with_depth(%s, %s, |r, d| { let _ = &mut *d; %s })", r, d, g.readExpr(t.Elt, "r", "d"))
 	case *ast.MapType:
-		return fmt.Sprintf("benc::unmarshal_map(%s, |r| %s, |r| %s)", r, g.readExpr(t.Key, "r"), g.readExpr(t.Value, "r"))
+		return fmt.Sprintf("benc::unmarshal_map_with_depth(%s, %s, |r, d| { let _ = &mut *d; %s }, |r, d| { let _ = &mut *d; %s })", r, d, g.readExpr(t.Key, "r", "d"), g.readExpr(t.Value, "r", "d"))
 	}
 	return "Ok(Default::default())"
 }

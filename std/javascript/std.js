@@ -10,8 +10,33 @@ class BencError extends Error {
 const ErrOverflow = new BencError('varint overflowed a 64-bit integer');
 const ErrBufTooSmall = new BencError('buffer was too small');
 const ErrInvalidData = new BencError('invalid wire data');
+const ErrDecodeLimit = new BencError('decode resource limit exceeded');
 const MAX_ELEMENTS = 1_048_576;
 const MAX_BYTES = 64 * 1024 * 1024;
+const MaxDecodeBytes = MAX_BYTES;
+const MaxDecodeElements = MAX_ELEMENTS;
+const MaxDecodeDepth = 128;
+
+class DecodeDepth {
+  constructor(maxDepth = MaxDecodeDepth) {
+    if (!Number.isSafeInteger(maxDepth) || maxDepth <= 0) {
+      throw new RangeError('benc: decode depth must be positive');
+    }
+    this._maxDepth = maxDepth;
+    this._depth = 0;
+  }
+  enter() {
+    if (this._depth >= this._maxDepth) throw ErrDecodeLimit;
+    this._depth++;
+  }
+  leave() {
+    if (this._depth > 0) this._depth--;
+  }
+}
+
+function newDecodeDepth(maxDepth = MaxDecodeDepth) {
+  return new DecodeDepth(maxDepth);
+}
 
 function integer(v, min, max) {
   if (typeof v === 'number' && !Number.isSafeInteger(v)) throw ErrOverflow;
@@ -24,11 +49,14 @@ function bounds(n, b, length) {
   if (!Number.isSafeInteger(n) || n < 0 || !Number.isSafeInteger(length) ||
       length < 0 || n > b.length || length > b.length - n) throw ErrBufTooSmall;
 }
-function count(value, n, b) {
+function count(value, n, b, minimumPerElement = 1) {
   if (value > BigInt(MAX_ELEMENTS)) throw ErrOverflow;
-  bounds(n, b, 0);
-  if (value > BigInt(b.length - n)) throw ErrBufTooSmall;
+  bounds(n, b, 4);
+  if (value > BigInt(Math.floor((b.length - n - 4) / minimumPerElement))) throw ErrBufTooSmall;
   return Number(value);
+}
+function validProgress(before, after, b) {
+  if (!Number.isSafeInteger(after) || after <= before || after > b.length) throw ErrInvalidData;
 }
 function checkedLength(value, n, b) {
   if (value > BigInt(MAX_BYTES)) throw ErrOverflow;
@@ -242,6 +270,8 @@ function skipString(n, b) {
 }
 
 // Unsafe string functions are aliases for the safe ones in JS
+const skipUint = skipVarint;
+const skipInt = skipVarint;
 const marshalUnsafeString = marshalString;
 const unmarshalUnsafeString = unmarshalString;
 
@@ -310,8 +340,10 @@ function terminator(n, b) {
 function skipSlice(n, b, skipElement) {
     let [newN, elementCount] = unmarshalUint(n, b);
     n = newN;
-    for (let i = 0, len = count(elementCount, n, b); i < len; i++) {
+    for (let i = 0, len = count(elementCount, n, b, 1); i < len; i++) {
+        const before = n;
         n = skipElement(n, b);
+        validProgress(before, n, b);
     }
     return terminator(n, b);
 }
@@ -340,12 +372,14 @@ function marshalSlice(n, b, slice, marshaler) {
 
 function unmarshalSlice(n, b, unmarshaler) {
     const [newN, lengthBI] = unmarshalUint(n, b);
-    const length = count(lengthBI, newN, b);
+    const length = count(lengthBI, newN, b, 1);
     const result = new Array(length);
     let currentN = newN;
     for (let i = 0; i < length; i++) {
+        const before = currentN;
         let value;
         [currentN, value] = unmarshaler(currentN, b);
+        validProgress(before, currentN, b);
         result[i] = value;
     }
     return [terminator(currentN, b), result];
@@ -357,9 +391,13 @@ function unmarshalSlice(n, b, unmarshaler) {
 function skipMap(n, b, skipKey, skipValue) {
     let [newN, pairCount] = unmarshalUint(n, b);
     n = newN;
-    for (let i = 0, len = count(pairCount, n, b); i < len; i++) {
+    for (let i = 0, len = count(pairCount, n, b, 2); i < len; i++) {
+        let before = n;
         n = skipKey(n, b);
+        validProgress(before, n, b);
+        before = n;
         n = skipValue(n, b);
+        validProgress(before, n, b);
     }
     return terminator(n, b);
 }
@@ -385,13 +423,17 @@ function marshalMap(n, b, m, kMarshaler, vMarshaler) {
 
 function unmarshalMap(n, b, kUnmarshaler, vUnmarshaler) {
     const [newN, sizeBI] = unmarshalUint(n, b);
-    const size = count(sizeBI, newN, b);
+    const size = count(sizeBI, newN, b, 2);
     const map = new Map();
     let currentN = newN;
     for (let i = 0; i < size; i++) {
+        let before = currentN;
         let key, value;
         [currentN, key] = kUnmarshaler(currentN, b);
+        validProgress(before, currentN, b);
+        before = currentN;
         [currentN, value] = vUnmarshaler(currentN, b);
+        validProgress(before, currentN, b);
         if (map.has(key)) throw ErrInvalidData;
         map.set(key, value);
     }
@@ -526,7 +568,9 @@ function unmarshalTime(n, b) {
 function skipPointer(n, b, skipElement) {
     const [newN, hasValue] = unmarshalBool(n, b);
     if (hasValue) {
-        return skipElement(newN, b);
+        const after = skipElement(newN, b);
+        validProgress(newN, after, b);
+        return after;
     }
     return newN;
 }
@@ -552,7 +596,125 @@ function unmarshalPointer(n, b, unmarshaler) {
     if (!hasValue) {
         return [newN, null];
     }
-    return unmarshaler(newN, b);
+    const [after, value] = unmarshaler(newN, b);
+    validProgress(newN, after, b);
+    return [after, value];
+}
+
+// --- Fixed-size Array ([N]T) & Byte Array ([N]byte) ---
+
+function sizeArray(arr, sizer) {
+    let s = 0;
+    for (const item of arr) s += sizer(item);
+    return s;
+}
+
+function marshalArray(n, b, arr, marshaler) {
+    for (const item of arr) n = marshaler(n, b, item);
+    return n;
+}
+
+function unmarshalArray(n, b, length, unmarshaler) {
+    if (!Number.isSafeInteger(length) || length < 0) throw ErrOverflow;
+    if (length > MAX_ELEMENTS) throw ErrOverflow;
+    bounds(n, b, 0);
+    if (length > b.length - n) throw ErrBufTooSmall;
+    const result = new Array(length);
+    let currentN = n;
+    for (let i = 0; i < length; i++) {
+        const before = currentN;
+        let value;
+        [currentN, value] = unmarshaler(currentN, b);
+        validProgress(before, currentN, b);
+        result[i] = value;
+    }
+    return [currentN, result];
+}
+
+function skipArray(n, b, length, skipElement) {
+    if (!Number.isSafeInteger(length) || length < 0) throw ErrOverflow;
+    if (length > MAX_ELEMENTS) throw ErrOverflow;
+    bounds(n, b, 0);
+    if (length > b.length - n) throw ErrBufTooSmall;
+    let currentN = n;
+    for (let i = 0; i < length; i++) {
+        const before = currentN;
+        currentN = skipElement(currentN, b);
+        validProgress(before, currentN, b);
+    }
+    return currentN;
+}
+
+function sizeByteArray(len) {
+    return len;
+}
+
+function marshalByteArray(n, b, src) {
+    bounds(n, b, src.length);
+    b.set(src, n);
+    return n + src.length;
+}
+
+function unmarshalByteArray(n, b, len) {
+    if (!Number.isSafeInteger(len) || len < 0 || len > MAX_BYTES) throw ErrOverflow;
+    bounds(n, b, len);
+    const out = new Uint8Array(len);
+    out.set(b.subarray(n, n + len));
+    return [n + len, out];
+}
+
+function skipByteArray(n, b, len) {
+    if (!Number.isSafeInteger(len) || len < 0 || len > MAX_BYTES) throw ErrOverflow;
+    bounds(n, b, len);
+    return n + len;
+}
+
+// --- Depth-Aware Composite Decoders ---
+
+function _withDepth(depth, fn) {
+    if (!(depth instanceof DecodeDepth)) throw ErrDecodeLimit;
+    depth.enter();
+    try {
+        return fn();
+    } finally {
+        depth.leave();
+    }
+}
+
+function skipSliceWithDepth(n, b, depth, skipElement) {
+    return _withDepth(depth, () => skipSlice(n, b, (off, buf) => skipElement(off, buf, depth)));
+}
+
+function unmarshalSliceWithDepth(n, b, depth, unmarshaler) {
+    return _withDepth(depth, () => unmarshalSlice(n, b, (off, buf) => unmarshaler(off, buf, depth)));
+}
+
+function skipMapWithDepth(n, b, depth, skipKey, skipValue) {
+    return _withDepth(depth, () => skipMap(n, b,
+        (off, buf) => skipKey(off, buf, depth),
+        (off, buf) => skipValue(off, buf, depth)));
+}
+
+function unmarshalMapWithDepth(n, b, depth, kUnmarshaler, vUnmarshaler) {
+    return _withDepth(depth, () => unmarshalMap(n, b,
+        (off, buf) => kUnmarshaler(off, buf, depth),
+        (off, buf) => vUnmarshaler(off, buf, depth)));
+}
+
+function skipPointerWithDepth(n, b, depth, skipElement) {
+    return _withDepth(depth, () => skipPointer(n, b, (off, buf) => skipElement(off, buf, depth)));
+}
+
+function unmarshalPointerWithDepth(n, b, depth, unmarshaler) {
+    return _withDepth(depth, () => unmarshalPointer(n, b, (off, buf) => unmarshaler(off, buf, depth)));
+}
+
+function skipArrayWithDepth(n, b, length, depth, skipElement) {
+    return _withDepth(depth, () => skipArray(n, b, length, (off, buf) => skipElement(off, buf, depth)));
+}
+
+function unmarshalArrayWithDepth(n, b, length, depth, unmarshaler) {
+    return _withDepth(depth, () => unmarshalArray(n, b, length, (off, buf) => unmarshaler(off, buf, depth)));
 }
 
 // --- Exports ---
@@ -560,9 +722,10 @@ function unmarshalPointer(n, b, unmarshaler) {
 // For CommonJS environments
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    BencError, ErrOverflow, ErrBufTooSmall, ErrInvalidData,
+    BencError, ErrOverflow, ErrBufTooSmall, ErrInvalidData, ErrDecodeLimit,
+    MaxDecodeBytes, MaxDecodeElements, MaxDecodeDepth, DecodeDepth, newDecodeDepth,
     // Varint
-    sizeUint, marshalUint, unmarshalUint, skipVarint,
+    sizeUint, marshalUint, unmarshalUint, skipVarint, skipUint, skipInt,
     sizeInt, marshalInt, unmarshalInt,
     // String
     sizeString, marshalString, unmarshalString, skipString,
@@ -589,6 +752,14 @@ if (typeof module !== 'undefined' && module.exports) {
     // Time
     Time, skipTime, sizeTime, marshalTime, unmarshalTime,
     // Pointer
-    skipPointer, sizePointer, marshalPointer, unmarshalPointer
+    skipPointer, sizePointer, marshalPointer, unmarshalPointer,
+    // Fixed-size Array & Byte Array
+    sizeArray, marshalArray, unmarshalArray, skipArray,
+    sizeByteArray, marshalByteArray, unmarshalByteArray, skipByteArray,
+    // Depth-aware composites
+    skipSliceWithDepth, unmarshalSliceWithDepth,
+    skipMapWithDepth, unmarshalMapWithDepth,
+    skipPointerWithDepth, unmarshalPointerWithDepth,
+    skipArrayWithDepth, unmarshalArrayWithDepth
   };
 }

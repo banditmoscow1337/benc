@@ -26,6 +26,41 @@ void test_strict_wire_values() {
     const std::byte duplicate_map[] = {std::byte{2}, std::byte{1}, std::byte{2}, std::byte{1}, std::byte{3}, std::byte{1}, std::byte{1}, std::byte{1}, std::byte{1}};
     auto result = unmarshal_map<uint8_t, uint8_t>(duplicate_map, 0, unmarshal_uint8, unmarshal_uint8);
     if (std::get<Error>(result) != Error::InvalidData) std::abort();
+
+    // Fixed-size array and byte array
+    std::vector<int32_t> arr = {1, -2};
+    std::vector<std::byte> arr_buf(size_array<int32_t>(arr, size_int32));
+    if (marshal_array<int32_t>(arr_buf, 0, arr, marshal_int32) != 8) std::abort();
+    std::vector<int32_t> arr_out(2);
+    if (std::get<std::size_t>(unmarshal_array<int32_t>(arr_buf, 0, arr_out, unmarshal_int32)) != 8 || arr_out != arr) std::abort();
+    if (std::get<std::size_t>(skip_array(arr_buf, 0, 2, skip_int32)) != 8) std::abort();
+
+    std::vector<std::byte> raw_in = {std::byte{0x41}, std::byte{0x42}, std::byte{0x43}};
+    std::vector<std::byte> raw_buf(size_byte_array(raw_in.size()));
+    if (marshal_byte_array(raw_buf, 0, raw_in) != 3) std::abort();
+    std::vector<std::byte> raw_out(3);
+    if (std::get<std::size_t>(unmarshal_byte_array(raw_buf, 0, raw_out)) != 3 || raw_out != raw_in) std::abort();
+    if (std::get<std::size_t>(skip_byte_array(raw_buf, 0, 3)) != 3) std::abort();
+
+    // Callback zero-progress rejection
+    const std::byte one_elem[] = {std::byte{1}, std::byte{7}, std::byte{1}, std::byte{1}, std::byte{1}, std::byte{1}};
+    auto stall = [](std::span<const std::byte>, std::size_t off) -> SkipResult { return off; };
+    if (std::get<Error>(skip_slice(one_elem, 0, stall)) != Error::InvalidData) std::abort();
+
+    // Offset wraparound check
+    if (std::get<Error>(unmarshal_uint32(one_elem, std::numeric_limits<std::size_t>::max())) != Error::BufferTooSmall) std::abort();
+
+    // Recursive depth budget
+    DecodeDepth budget(16);
+    std::vector<std::byte> deep(18, std::byte{1});
+    auto rec_skip = [&](auto& self, std::span<const std::byte> buf, std::size_t off, DecodeDepth& d) -> SkipResult {
+        return skip_pointer_with_depth(buf, off, d, [&](std::span<const std::byte> b2, std::size_t o2, DecodeDepth& d2) {
+            return self(self, b2, o2, d2);
+        });
+    };
+    if (std::get<Error>(rec_skip(rec_skip, deep, 0, budget)) != Error::DecodeLimit) std::abort();
+    const std::byte shallow[] = {std::byte{1}, std::byte{0}};
+    if (std::get<std::size_t>(rec_skip(rec_skip, shallow, 0, budget)) != 2) std::abort();
 }
 
 //-///////////////////////////////////////////////////////////////////////////

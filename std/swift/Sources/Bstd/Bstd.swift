@@ -25,11 +25,36 @@ struct BstdConstants {
     static let maxVarintLen64 = 10
     static let maxDecodeBytes = 64 * 1024 * 1024
     static let maxDecodeElements = 1_048_576
+    static let maxDecodeDepth = 128
+}
+
+/// Per-operation recursion budget for nested composite decoders.
+public final class DecodeDepth {
+    private let maxDepth: Int
+    private var depth: Int = 0
+
+    public init(maxDepth: Int = Bstd.maxDecodeDepth) {
+        precondition(maxDepth > 0, "benc: decode depth must be positive")
+        self.maxDepth = maxDepth
+    }
+
+    fileprivate func enter() throws {
+        guard depth < maxDepth else { throw BstdError.decodeLimit }
+        depth += 1
+    }
+
+    fileprivate func leave() {
+        if depth > 0 { depth -= 1 }
+    }
 }
 
 // Core Bstd Implementation
 
 public struct Bstd {
+    public static let maxDecodeBytes = BstdConstants.maxDecodeBytes
+    public static let maxDecodeElements = BstdConstants.maxDecodeElements
+    public static let maxDecodeDepth = BstdConstants.maxDecodeDepth
+
     private static func hasRoom(_ index: Int, _ size: Int, _ buffer: [UInt8]) -> Bool {
         index >= 0 && index <= buffer.count && size >= 0 && size <= buffer.count - index
     }
@@ -48,9 +73,16 @@ public struct Bstd {
         var cursor = index
         let raw = try unmarshalUInt(at: &cursor, from: buffer)
         guard raw <= UInt64(BstdConstants.maxDecodeElements) else { throw BstdError.decodeLimit }
-        guard hasRoom(cursor, 0, buffer), raw <= UInt64((buffer.count - cursor) / minimum) else { throw BstdError.bufferTooSmall }
+        guard hasRoom(cursor, BstdConstants.terminator.count, buffer),
+              raw <= UInt64((buffer.count - cursor - BstdConstants.terminator.count) / minimum) else {
+            throw BstdError.bufferTooSmall
+        }
         index = cursor
         return Int(raw)
+    }
+
+    private static func requireProgress(before: Int, after: Int, in buffer: [UInt8]) throws {
+        guard after > before && after <= buffer.count else { throw BstdError.invalidData }
     }
 
     private static func checkTerminator(at index: inout Int, from buffer: [UInt8]) throws {
@@ -176,7 +208,9 @@ public struct Bstd {
         var result: [T] = []
         
         for _ in 0..<count {
+            let before = cursor
             result.append(try unmarshaler(&cursor, buffer))
+            try requireProgress(before: before, after: cursor, in: buffer)
         }
         
         try checkTerminator(at: &cursor, from: buffer)
@@ -190,7 +224,9 @@ public struct Bstd {
         let count = try readCount(at: &cursor, from: buffer, minimum: 1)
         
         for _ in 0..<count {
+            let before = cursor
             try skipElement(&cursor, buffer)
+            try requireProgress(before: before, after: cursor, in: buffer)
         }
         
         try checkTerminator(at: &cursor, from: buffer)
@@ -230,8 +266,12 @@ public struct Bstd {
         var result: [K: V] = [:]
         
         for _ in 0..<count {
+            let beforeKey = cursor
             let key = try kUnmarshaler(&cursor, buffer)
+            try requireProgress(before: beforeKey, after: cursor, in: buffer)
+            let beforeVal = cursor
             let value = try vUnmarshaler(&cursor, buffer)
+            try requireProgress(before: beforeVal, after: cursor, in: buffer)
             if case .some = result.updateValue(value, forKey: key) { throw BstdError.invalidData }
         }
         
@@ -246,8 +286,12 @@ public struct Bstd {
         let count = try readCount(at: &cursor, from: buffer, minimum: 2)
         
         for _ in 0..<count {
+            let beforeKey = cursor
             try skipKey(&cursor, buffer)
+            try requireProgress(before: beforeKey, after: cursor, in: buffer)
+            let beforeVal = cursor
             try skipValue(&cursor, buffer)
+            try requireProgress(before: beforeVal, after: cursor, in: buffer)
         }
         
         try checkTerminator(at: &cursor, from: buffer)
@@ -621,7 +665,9 @@ public struct Bstd {
         var cursor = index
         let hasValue = try unmarshalBool(at: &cursor, from: buffer)
         if hasValue {
+            let before = cursor
             let value = try unmarshaler(&cursor, buffer)
+            try requireProgress(before: before, after: cursor, in: buffer)
             index = cursor
             return value
         }
@@ -634,8 +680,135 @@ public struct Bstd {
         var cursor = index
         let hasValue = try unmarshalBool(at: &cursor, from: buffer)
         if hasValue {
+            let before = cursor
             try skipElement(&cursor, buffer)
+            try requireProgress(before: before, after: cursor, in: buffer)
         }
         index = cursor
+    }
+
+    // Varint Skip Aliases
+
+    public static func skipUInt(at index: inout Int, in buffer: [UInt8]) throws {
+        try skipVarint(at: &index, in: buffer)
+    }
+
+    public static func skipInt(at index: inout Int, in buffer: [UInt8]) throws {
+        try skipVarint(at: &index, in: buffer)
+    }
+
+    // Fixed-Size Array ([N]T) & Byte Array ([N]byte)
+
+    public static func sizeArray<T>(_ array: [T], sizer: (T) -> Int) -> Int {
+        return array.reduce(0) { $0 + sizer($1) }
+    }
+
+    public static func marshalArray<T>(_ array: [T], at index: inout Int, into buffer: inout [UInt8], marshaler: (T, inout Int, inout [UInt8]) throws -> Void) throws {
+        for item in array {
+            try marshaler(item, &index, &buffer)
+        }
+    }
+
+    public static func unmarshalArray<T>(at index: inout Int, from buffer: [UInt8], count: Int, unmarshaler: (inout Int, [UInt8]) throws -> T) throws -> [T] {
+        guard count >= 0 && count <= BstdConstants.maxDecodeElements else { throw BstdError.decodeLimit }
+        guard hasRoom(index, 0, buffer), count <= buffer.count - index else { throw BstdError.bufferTooSmall }
+        var cursor = index
+        var result: [T] = []
+        result.reserveCapacity(count)
+        for _ in 0..<count {
+            let before = cursor
+            result.append(try unmarshaler(&cursor, buffer))
+            try requireProgress(before: before, after: cursor, in: buffer)
+        }
+        index = cursor
+        return result
+    }
+
+    public static func skipArray(at index: inout Int, in buffer: [UInt8], count: Int, skipElement: (inout Int, [UInt8]) throws -> Void) throws {
+        guard count >= 0 && count <= BstdConstants.maxDecodeElements else { throw BstdError.decodeLimit }
+        guard hasRoom(index, 0, buffer), count <= buffer.count - index else { throw BstdError.bufferTooSmall }
+        var cursor = index
+        for _ in 0..<count {
+            let before = cursor
+            try skipElement(&cursor, buffer)
+            try requireProgress(before: before, after: cursor, in: buffer)
+        }
+        index = cursor
+    }
+
+    public static func sizeByteArray(_ length: Int) -> Int { return length }
+
+    public static func marshalByteArray(_ data: [UInt8], at index: inout Int, into buffer: inout [UInt8]) throws {
+        guard hasRoom(index, data.count, buffer) else { throw BstdError.bufferTooSmall }
+        buffer.replaceSubrange(index..<index+data.count, with: data)
+        index += data.count
+    }
+
+    public static func unmarshalByteArray(at index: inout Int, from buffer: [UInt8], count: Int) throws -> [UInt8] {
+        guard count >= 0 && count <= BstdConstants.maxDecodeBytes else { throw BstdError.decodeLimit }
+        guard hasRoom(index, count, buffer) else { throw BstdError.bufferTooSmall }
+        let out = Array(buffer[index..<index+count])
+        index += count
+        return out
+    }
+
+    public static func skipByteArray(at index: inout Int, in buffer: [UInt8], count: Int) throws {
+        guard count >= 0 && count <= BstdConstants.maxDecodeBytes else { throw BstdError.decodeLimit }
+        guard hasRoom(index, count, buffer) else { throw BstdError.bufferTooSmall }
+        index += count
+    }
+
+    // Depth-Aware Composite Decoders
+
+    public static func skipSliceWithDepth(at index: inout Int, in buffer: [UInt8], depth: DecodeDepth, skipElement: (inout Int, [UInt8], DecodeDepth) throws -> Void) throws {
+        try depth.enter()
+        defer { depth.leave() }
+        try skipSlice(at: &index, in: buffer) { off, buf in try skipElement(&off, buf, depth) }
+    }
+
+    public static func unmarshalSliceWithDepth<T>(at index: inout Int, from buffer: [UInt8], depth: DecodeDepth, unmarshaler: (inout Int, [UInt8], DecodeDepth) throws -> T) throws -> [T] {
+        try depth.enter()
+        defer { depth.leave() }
+        return try unmarshalSlice(at: &index, from: buffer) { off, buf in try unmarshaler(&off, buf, depth) }
+    }
+
+    public static func skipMapWithDepth(at index: inout Int, in buffer: [UInt8], depth: DecodeDepth, skipKey: (inout Int, [UInt8], DecodeDepth) throws -> Void, skipValue: (inout Int, [UInt8], DecodeDepth) throws -> Void) throws {
+        try depth.enter()
+        defer { depth.leave() }
+        try skipMap(at: &index, in: buffer,
+            skipKey: { off, buf in try skipKey(&off, buf, depth) },
+            skipValue: { off, buf in try skipValue(&off, buf, depth) })
+    }
+
+    public static func unmarshalMapWithDepth<K: Hashable, V>(at index: inout Int, from buffer: [UInt8], depth: DecodeDepth, kUnmarshaler: (inout Int, [UInt8], DecodeDepth) throws -> K, vUnmarshaler: (inout Int, [UInt8], DecodeDepth) throws -> V) throws -> [K: V] {
+        try depth.enter()
+        defer { depth.leave() }
+        return try unmarshalMap(at: &index, from: buffer,
+            kUnmarshaler: { off, buf in try kUnmarshaler(&off, buf, depth) },
+            vUnmarshaler: { off, buf in try vUnmarshaler(&off, buf, depth) })
+    }
+
+    public static func skipPointerWithDepth(at index: inout Int, in buffer: [UInt8], depth: DecodeDepth, skipElement: (inout Int, [UInt8], DecodeDepth) throws -> Void) throws {
+        try depth.enter()
+        defer { depth.leave() }
+        try skipPointer(at: &index, in: buffer) { off, buf in try skipElement(&off, buf, depth) }
+    }
+
+    public static func unmarshalPointerWithDepth<T>(at index: inout Int, from buffer: [UInt8], depth: DecodeDepth, unmarshaler: (inout Int, [UInt8], DecodeDepth) throws -> T) throws -> T? {
+        try depth.enter()
+        defer { depth.leave() }
+        return try unmarshalPointer(at: &index, from: buffer) { off, buf in try unmarshaler(&off, buf, depth) }
+    }
+
+    public static func skipArrayWithDepth(at index: inout Int, in buffer: [UInt8], count: Int, depth: DecodeDepth, skipElement: (inout Int, [UInt8], DecodeDepth) throws -> Void) throws {
+        try depth.enter()
+        defer { depth.leave() }
+        try skipArray(at: &index, in: buffer, count: count) { off, buf in try skipElement(&off, buf, depth) }
+    }
+
+    public static func unmarshalArrayWithDepth<T>(at index: inout Int, from buffer: [UInt8], count: Int, depth: DecodeDepth, unmarshaler: (inout Int, [UInt8], DecodeDepth) throws -> T) throws -> [T] {
+        try depth.enter()
+        defer { depth.leave() }
+        return try unmarshalArray(at: &index, from: buffer, count: count) { off, buf in try unmarshaler(&off, buf, depth) }
     }
 }

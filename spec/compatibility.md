@@ -12,7 +12,7 @@ until the tag is published.
 
 | Component | Source or installation | Version |
 | --- | --- | --- |
-| CLI and Go runtime | `go build ./cmd`, `github.com/banditmoscow1337/benc/std/golang` | Git tag `v2.0.0` |
+| CLI and Go runtime | `go build ./cmd`, `github.com/banditmoscow1337/benc/v2/std/golang` | Git tag `v2.0.0` |
 | C / C++ | `std/c/benc.h`, `std/c++/std.hpp` | repository tag `v2.0.0` |
 | JavaScript / TypeScript | `npm install ./std/javascript` | `2.0.0`, one package |
 | Python | `python -m pip install ./std/python` | `2.0.0` |

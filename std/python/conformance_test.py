@@ -110,3 +110,29 @@ class Conformance(unittest.TestCase):
                             b.BencError.OVERFLOW if category in ('overflow', 'limit') else
                             b.BencError.INVALID_DATA)
                 self.assertEqual(error.exception.error_type, expected)
+
+    def test_fixed_arrays_progress_and_depth(self):
+        arr = [1, -2]
+        out = bytearray(b.size_array(arr, b.size_int32))
+        self.assertEqual(b.marshal_array(0, out, arr, b.marshal_int32), 8)
+        self.assertEqual(b.skip_array(0, bytes(out), 2, b.skip_int32), 8)
+        self.assertEqual(b.unmarshal_array(0, bytes(out), 2, b.unmarshal_int32), (8, arr))
+
+        raw = b'ABC'
+        raw_out = bytearray(b.size_byte_array(len(raw)))
+        self.assertEqual(b.marshal_byte_array(0, raw_out, raw), 3)
+        self.assertEqual(b.skip_byte_array(0, bytes(raw_out), 3), 3)
+        self.assertEqual(b.unmarshal_byte_array(0, bytes(raw_out), 3), (3, raw))
+
+        one = bytes([1, 7, 1, 1, 1, 1])
+        with self.assertRaises(b.BencException) as err:
+            b.skip_slice(0, one, lambda off, _buf: off)
+        self.assertEqual(err.exception.error_type, b.BencError.INVALID_DATA)
+
+        budget = b.new_decode_depth(16)
+        deep = bytes([1] * 18)
+        rec = lambda off, data, d: b.skip_optional_with_depth(off, data, d, rec)
+        with self.assertRaises(b.BencException) as err:
+            b.skip_optional_with_depth(0, deep, budget, rec)
+        self.assertEqual(err.exception.error_type, b.BencError.DECODE_LIMIT)
+        self.assertEqual(b.skip_optional_with_depth(0, bytes([1, 0]), budget, rec), 2)

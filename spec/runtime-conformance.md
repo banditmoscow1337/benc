@@ -12,18 +12,21 @@ except maps with more than one entry, whose key iteration order is not
 canonical. The normal map profile rejects duplicate decoded keys; generic
 skip functions cannot compare keys.
 
-Decoder budgets per field are 64 MiB and 1,048,576 elements. C and Go offer
-explicit depth-aware composite APIs; callers with recursive declarations must
-forward their depth state. The other runtimes bound a single collection and
-payload but do not yet expose a common recursive depth parameter.
+Decoder budgets per field are 64 MiB, 1,048,576 elements, and 128 nested
+composite levels. C enforces depth automatically via thread-local
+`BSTD_MAX_DECODE_DEPTH`; Go, C++, JavaScript/TypeScript, Python, Rust, Java,
+Kotlin, Scala, Swift, and C# expose a per-operation `DecodeDepth` budget with
+`...WithDepth` / `..._with_depth` composite entrypoints, callback forward-progress
+verification, terminator-aware collection count preflight, and fixed-size
+array (`[N]T`) / byte-array (`[N]byte`) helpers.
 
 | Runtime | Shared JSON corpus run here | Other tests | Caveat |
 | --- | --- | --- | --- |
 | Go | yes, `std/golang/hardening_test.go` | `go test ./...` | `int`/`uint` are native width |
 | C | targeted strict vectors | C tests and hardening test | Generic map owns parallel key/value arrays; key equality is caller-specific |
 | C++ | targeted strict vectors | C++20 test | Native-width varints |
-| JavaScript | yes, Node built-in test | 35 cases | Exact timestamp uses `Time` |
-| TypeScript | yes, generated JS via same Node test | 35 cases | Rebuild checked with `build.js --check` |
+| JavaScript | yes, Node built-in test | 36 cases | Exact timestamp uses `Time` |
+| TypeScript | yes, generated JS via same Node test | 36 cases | Rebuild checked with `build.js --check` |
 | Python | yes, `unittest` | existing unit tests | Exact timestamp uses `*_time_nanos` |
 | Rust | targeted strict vectors | `cargo test`, generated native smoke | Native CI requires Cargo/rustc |
 | Java | targeted strict vectors | `mvn test`, generated Java pipeline | Maven package built in CI |
@@ -51,9 +54,12 @@ dotnet test 'std/c#/benc.sln'
 ```
 
 CI runs these commands on every PR and on main, including installed package
-smoke checks for JS/TS and Python and C/C++ ASan/UBSan checks. The manual and
-weekly native workflow compiles each source-language parser into every native
-target. The shared JSON corpus is executable in Go, JavaScript/TypeScript and
+smoke checks for JS/TS and Python and C/C++ ASan/UBSan checks. Within
+`conformance/`, `TestCrossDecode` exercises producer → consumer interchange,
+`TestGeneratedHardening` tests generated code against depth limits and malformed
+wires, and `TestAllocBudgets` enforces Go, C, and C++ allocation and
+performance budgets. The manual and weekly native workflow compiles each
+source-language parser into every native target. The shared JSON corpus is executable in Go, JavaScript/TypeScript and
 Python. C and C++ exercise selected corpus failures through native tests;
 the other packages have targeted regression cases, not a complete JSON-driven
 runner yet. CI results are the authority for toolchains unavailable locally.

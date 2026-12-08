@@ -13,8 +13,42 @@ const TERMINATOR: [u8; 4] = [1, 1, 1, 1];
 
 /// The maximum number of bytes a 64-bit varint can occupy.
 const MAX_VARINT_LEN_64: usize = 10;
-const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_DECODE_ELEMENTS: u64 = 1_048_576;
+pub const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_DECODE_ELEMENTS: u64 = 1_048_576;
+pub const MAX_DECODE_DEPTH: usize = 128;
+
+/// Per-operation recursion budget for nested composite decoders.
+pub struct DecodeDepth {
+    max_depth: usize,
+    depth: usize,
+}
+
+impl DecodeDepth {
+    pub fn new(max_depth: usize) -> Self {
+        assert!(max_depth > 0, "benc: decode depth must be positive");
+        Self { max_depth, depth: 0 }
+    }
+
+    fn enter(&mut self) -> Result<()> {
+        if self.depth >= self.max_depth {
+            return Err(Error::DecodeLimit);
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        if self.depth > 0 {
+            self.depth -= 1;
+        }
+    }
+}
+
+impl Default for DecodeDepth {
+    fn default() -> Self {
+        Self::new(MAX_DECODE_DEPTH)
+    }
+}
 
 /// A specialized `Result` type for bstd operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -38,6 +72,8 @@ pub enum Error {
     InvalidBool,
     #[error("duplicate map key")]
     DuplicateKey,
+    #[error("callback did not advance the decode cursor")]
+    InvalidProgress,
 }
 
 // ===================================================================================
@@ -80,7 +116,8 @@ fn read_count(reader: &mut &[u8], minimum_bytes: usize) -> Result<usize> {
     let raw = unmarshal_uint(reader)?;
     if raw > MAX_DECODE_ELEMENTS { return Err(Error::DecodeLimit); }
     let count = usize::try_from(raw).map_err(|_| Error::OutOfRange)?;
-    if count > reader.len() / minimum_bytes { return Err(Error::BufferTooSmall); }
+    if reader.len() < TERMINATOR.len() { return Err(Error::BufferTooSmall); }
+    if count > (reader.len() - TERMINATOR.len()) / minimum_bytes { return Err(Error::BufferTooSmall); }
     Ok(count)
 }
 
@@ -208,9 +245,14 @@ pub fn unmarshal_slice<T>(
 ) -> Result<Vec<T>> {
     let mut cursor = *reader;
     let len = read_count(&mut cursor, 1)?;
+    if size_of::<T>() != 0 && (len as u64) > MAX_DECODE_BYTES / (size_of::<T>() as u64) {
+        return Err(Error::DecodeLimit);
+    }
     let mut vec = Vec::new();
     for _ in 0..len {
+        let before = cursor.len();
         vec.push(unmarshaler(&mut cursor)?);
+        if cursor.len() >= before { return Err(Error::InvalidProgress); }
     }
     let terminator = advance(&mut cursor, TERMINATOR.len())?;
     if terminator != TERMINATOR {
@@ -228,7 +270,9 @@ pub fn skip_slice(
     let mut cursor = *reader;
     let len = read_count(&mut cursor, 1)?;
     for _ in 0..len {
+        let before = cursor.len();
         skip_element(&mut cursor)?;
+        if cursor.len() >= before { return Err(Error::InvalidProgress); }
     }
     let terminator = advance(&mut cursor, TERMINATOR.len())?;
     if terminator != TERMINATOR {
@@ -285,10 +329,18 @@ where
 {
     let mut cursor = *reader;
     let len = read_count(&mut cursor, 2)?;
+    let entry_bytes = (size_of::<K>() + size_of::<V>() + 16) as u64;
+    if (len as u64) > MAX_DECODE_BYTES / entry_bytes {
+        return Err(Error::DecodeLimit);
+    }
     let mut map = HashMap::new();
     for _ in 0..len {
+        let before_k = cursor.len();
         let k = k_unmarshaler(&mut cursor)?;
+        if cursor.len() >= before_k { return Err(Error::InvalidProgress); }
+        let before_v = cursor.len();
         let v = v_unmarshaler(&mut cursor)?;
+        if cursor.len() >= before_v { return Err(Error::InvalidProgress); }
         if map.insert(k, v).is_some() { return Err(Error::DuplicateKey); }
     }
     let terminator = advance(&mut cursor, TERMINATOR.len())?;
@@ -308,8 +360,12 @@ pub fn skip_map(
     let mut cursor = *reader;
     let len = read_count(&mut cursor, 2)?;
     for _ in 0..len {
+        let before_k = cursor.len();
         skip_key(&mut cursor)?;
+        if cursor.len() >= before_k { return Err(Error::InvalidProgress); }
+        let before_v = cursor.len();
         skip_value(&mut cursor)?;
+        if cursor.len() >= before_v { return Err(Error::InvalidProgress); }
     }
     let terminator = advance(&mut cursor, TERMINATOR.len())?;
     if terminator != TERMINATOR {
@@ -690,7 +746,10 @@ pub fn unmarshal_option<T>(
 ) -> Result<Option<T>> {
     let mut cursor = *reader;
     let result = if unmarshal_bool(&mut cursor)? {
-        Some(unmarshaler(&mut cursor)?)
+        let before = cursor.len();
+        let val = unmarshaler(&mut cursor)?;
+        if cursor.len() >= before { return Err(Error::InvalidProgress); }
+        Some(val)
     } else {
         None
     };
@@ -705,8 +764,416 @@ pub fn skip_option(
 ) -> Result<()> {
     let mut cursor = *reader;
     if unmarshal_bool(&mut cursor)? {
+        let before = cursor.len();
         skip_element(&mut cursor)?;
+        if cursor.len() >= before { return Err(Error::InvalidProgress); }
     }
+    *reader = cursor;
+    Ok(())
+}
+
+// ===================================================================================
+// Fixed-Size Array ([N]T) & Byte Array ([N]u8)
+// ===================================================================================
+
+/// Returns the number of bytes required to marshal a fixed-size array (no length prefix or terminator).
+pub fn size_array<T>(arr: &[T], sizer: impl Fn(&T) -> usize) -> usize {
+    arr.iter().map(sizer).sum()
+}
+
+/// Marshals a fixed-size array into the writer (no length prefix or terminator).
+pub fn marshal_array<T>(
+    arr: &[T],
+    writer: &mut &mut [u8],
+    marshaler: impl Fn(&T, &mut &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    for item in arr {
+        marshaler(item, writer)?;
+    }
+    Ok(())
+}
+
+/// Unmarshals `count` consecutive elements into a `Vec<T>`.
+pub fn unmarshal_array<T>(
+    reader: &mut &[u8],
+    count: usize,
+    unmarshaler: impl Fn(&mut &[u8]) -> Result<T>,
+) -> Result<Vec<T>> {
+    if (count as u64) > MAX_DECODE_ELEMENTS
+        || (size_of::<T>() != 0 && (count as u64) > MAX_DECODE_BYTES / (size_of::<T>() as u64))
+    {
+        return Err(Error::DecodeLimit);
+    }
+    if count > reader.len() {
+        return Err(Error::BufferTooSmall);
+    }
+    let mut cursor = *reader;
+    let mut vec = Vec::with_capacity(count);
+    for _ in 0..count {
+        let before = cursor.len();
+        vec.push(unmarshaler(&mut cursor)?);
+        if cursor.len() >= before {
+            return Err(Error::InvalidProgress);
+        }
+    }
+    *reader = cursor;
+    Ok(vec)
+}
+
+/// Unmarshals `dst.len()` consecutive elements directly into `dst` without heap allocation.
+pub fn unmarshal_array_into<T>(
+    reader: &mut &[u8],
+    dst: &mut [T],
+    mut unmarshaler: impl FnMut(&mut &[u8]) -> Result<T>,
+) -> Result<()> {
+    let count = dst.len();
+    if (count as u64) > MAX_DECODE_ELEMENTS
+        || (size_of::<T>() != 0 && (count as u64) > MAX_DECODE_BYTES / (size_of::<T>() as u64))
+    {
+        return Err(Error::DecodeLimit);
+    }
+    if count > reader.len() {
+        return Err(Error::BufferTooSmall);
+    }
+    let mut cursor = *reader;
+    for slot in dst.iter_mut() {
+        let before = cursor.len();
+        *slot = unmarshaler(&mut cursor)?;
+        if cursor.len() >= before {
+            return Err(Error::InvalidProgress);
+        }
+    }
+    *reader = cursor;
+    Ok(())
+}
+
+/// Skips `count` consecutive elements of a fixed-size array.
+pub fn skip_array(
+    reader: &mut &[u8],
+    count: usize,
+    skip_element: impl Fn(&mut &[u8]) -> Result<()>,
+) -> Result<()> {
+    if (count as u64) > MAX_DECODE_ELEMENTS {
+        return Err(Error::DecodeLimit);
+    }
+    if count > reader.len() {
+        return Err(Error::BufferTooSmall);
+    }
+    let mut cursor = *reader;
+    for _ in 0..count {
+        let before = cursor.len();
+        skip_element(&mut cursor)?;
+        if cursor.len() >= before {
+            return Err(Error::InvalidProgress);
+        }
+    }
+    *reader = cursor;
+    Ok(())
+}
+
+pub const fn size_byte_array(len: usize) -> usize {
+    len
+}
+
+pub fn marshal_byte_array(src: &[u8], writer: &mut &mut [u8]) -> Result<()> {
+    write_to_slice(writer, src)
+}
+
+pub fn unmarshal_byte_array(reader: &mut &[u8], dst: &mut [u8]) -> Result<()> {
+    let bytes = advance(reader, dst.len())?;
+    dst.copy_from_slice(bytes);
+    Ok(())
+}
+
+pub fn skip_byte_array(reader: &mut &[u8], len: usize) -> Result<()> {
+    advance(reader, len)?;
+    Ok(())
+}
+
+// ===================================================================================
+// Depth-Aware Composite Decoders
+// ===================================================================================
+
+pub fn skip_slice_with_depth(
+    reader: &mut &[u8],
+    depth: &mut DecodeDepth,
+    mut skip_element: impl FnMut(&mut &[u8], &mut DecodeDepth) -> Result<()>,
+) -> Result<()> {
+    depth.enter()?;
+    let mut cursor = *reader;
+    let res = (|| {
+        let len = read_count(&mut cursor, 1)?;
+        for _ in 0..len {
+            let before = cursor.len();
+            skip_element(&mut cursor, depth)?;
+            if cursor.len() >= before {
+                return Err(Error::InvalidProgress);
+            }
+        }
+        let terminator = advance(&mut cursor, TERMINATOR.len())?;
+        if terminator != TERMINATOR {
+            return Err(Error::MissingTerminator);
+        }
+        Ok(())
+    })();
+    depth.leave();
+    res?;
+    *reader = cursor;
+    Ok(())
+}
+
+pub fn unmarshal_slice_with_depth<T>(
+    reader: &mut &[u8],
+    depth: &mut DecodeDepth,
+    mut unmarshaler: impl FnMut(&mut &[u8], &mut DecodeDepth) -> Result<T>,
+) -> Result<Vec<T>> {
+    depth.enter()?;
+    let mut cursor = *reader;
+    let res = (|| {
+        let len = read_count(&mut cursor, 1)?;
+        if size_of::<T>() != 0 && (len as u64) > MAX_DECODE_BYTES / (size_of::<T>() as u64) {
+            return Err(Error::DecodeLimit);
+        }
+        let mut vec = Vec::new();
+        for _ in 0..len {
+            let before = cursor.len();
+            vec.push(unmarshaler(&mut cursor, depth)?);
+            if cursor.len() >= before {
+                return Err(Error::InvalidProgress);
+            }
+        }
+        let terminator = advance(&mut cursor, TERMINATOR.len())?;
+        if terminator != TERMINATOR {
+            return Err(Error::MissingTerminator);
+        }
+        Ok(vec)
+    })();
+    depth.leave();
+    let vec = res?;
+    *reader = cursor;
+    Ok(vec)
+}
+
+pub fn skip_map_with_depth(
+    reader: &mut &[u8],
+    depth: &mut DecodeDepth,
+    mut skip_key: impl FnMut(&mut &[u8], &mut DecodeDepth) -> Result<()>,
+    mut skip_value: impl FnMut(&mut &[u8], &mut DecodeDepth) -> Result<()>,
+) -> Result<()> {
+    depth.enter()?;
+    let mut cursor = *reader;
+    let res = (|| {
+        let len = read_count(&mut cursor, 2)?;
+        for _ in 0..len {
+            let before_k = cursor.len();
+            skip_key(&mut cursor, depth)?;
+            if cursor.len() >= before_k {
+                return Err(Error::InvalidProgress);
+            }
+            let before_v = cursor.len();
+            skip_value(&mut cursor, depth)?;
+            if cursor.len() >= before_v {
+                return Err(Error::InvalidProgress);
+            }
+        }
+        let terminator = advance(&mut cursor, TERMINATOR.len())?;
+        if terminator != TERMINATOR {
+            return Err(Error::MissingTerminator);
+        }
+        Ok(())
+    })();
+    depth.leave();
+    res?;
+    *reader = cursor;
+    Ok(())
+}
+
+pub fn unmarshal_map_with_depth<'a, K, V>(
+    reader: &mut &'a [u8],
+    depth: &mut DecodeDepth,
+    mut k_unmarshaler: impl FnMut(&mut &'a [u8], &mut DecodeDepth) -> Result<K>,
+    mut v_unmarshaler: impl FnMut(&mut &'a [u8], &mut DecodeDepth) -> Result<V>,
+) -> Result<HashMap<K, V>>
+where
+    K: Eq + Hash,
+{
+    depth.enter()?;
+    let mut cursor = *reader;
+    let res = (|| {
+        let len = read_count(&mut cursor, 2)?;
+        let entry_bytes = (size_of::<K>() + size_of::<V>() + 16) as u64;
+        if (len as u64) > MAX_DECODE_BYTES / entry_bytes {
+            return Err(Error::DecodeLimit);
+        }
+        let mut map = HashMap::new();
+        for _ in 0..len {
+            let before_k = cursor.len();
+            let k = k_unmarshaler(&mut cursor, depth)?;
+            if cursor.len() >= before_k {
+                return Err(Error::InvalidProgress);
+            }
+            let before_v = cursor.len();
+            let v = v_unmarshaler(&mut cursor, depth)?;
+            if cursor.len() >= before_v {
+                return Err(Error::InvalidProgress);
+            }
+            if map.insert(k, v).is_some() {
+                return Err(Error::DuplicateKey);
+            }
+        }
+        let terminator = advance(&mut cursor, TERMINATOR.len())?;
+        if terminator != TERMINATOR {
+            return Err(Error::MissingTerminator);
+        }
+        Ok(map)
+    })();
+    depth.leave();
+    let map = res?;
+    *reader = cursor;
+    Ok(map)
+}
+
+pub fn skip_option_with_depth(
+    reader: &mut &[u8],
+    depth: &mut DecodeDepth,
+    mut skip_element: impl FnMut(&mut &[u8], &mut DecodeDepth) -> Result<()>,
+) -> Result<()> {
+    depth.enter()?;
+    let mut cursor = *reader;
+    let res = (|| {
+        if unmarshal_bool(&mut cursor)? {
+            let before = cursor.len();
+            skip_element(&mut cursor, depth)?;
+            if cursor.len() >= before {
+                return Err(Error::InvalidProgress);
+            }
+        }
+        Ok(())
+    })();
+    depth.leave();
+    res?;
+    *reader = cursor;
+    Ok(())
+}
+
+pub fn unmarshal_option_with_depth<T>(
+    reader: &mut &[u8],
+    depth: &mut DecodeDepth,
+    mut unmarshaler: impl FnMut(&mut &[u8], &mut DecodeDepth) -> Result<T>,
+) -> Result<Option<T>> {
+    depth.enter()?;
+    let mut cursor = *reader;
+    let res = (|| {
+        if unmarshal_bool(&mut cursor)? {
+            let before = cursor.len();
+            let v = unmarshaler(&mut cursor, depth)?;
+            if cursor.len() >= before {
+                return Err(Error::InvalidProgress);
+            }
+            Ok(Some(v))
+        } else {
+            Ok(None)
+        }
+    })();
+    depth.leave();
+    let val = res?;
+    *reader = cursor;
+    Ok(val)
+}
+
+pub fn skip_array_with_depth(
+    reader: &mut &[u8],
+    count: usize,
+    depth: &mut DecodeDepth,
+    mut skip_element: impl FnMut(&mut &[u8], &mut DecodeDepth) -> Result<()>,
+) -> Result<()> {
+    depth.enter()?;
+    let mut cursor = *reader;
+    let res = (|| {
+        if (count as u64) > MAX_DECODE_ELEMENTS {
+            return Err(Error::DecodeLimit);
+        }
+        if count > cursor.len() {
+            return Err(Error::BufferTooSmall);
+        }
+        for _ in 0..count {
+            let before = cursor.len();
+            skip_element(&mut cursor, depth)?;
+            if cursor.len() >= before {
+                return Err(Error::InvalidProgress);
+            }
+        }
+        Ok(())
+    })();
+    depth.leave();
+    res?;
+    *reader = cursor;
+    Ok(())
+}
+
+pub fn unmarshal_array_with_depth<T>(
+    reader: &mut &[u8],
+    count: usize,
+    depth: &mut DecodeDepth,
+    mut unmarshaler: impl FnMut(&mut &[u8], &mut DecodeDepth) -> Result<T>,
+) -> Result<Vec<T>> {
+    depth.enter()?;
+    let mut cursor = *reader;
+    let res = (|| {
+        if (count as u64) > MAX_DECODE_ELEMENTS
+            || (size_of::<T>() != 0 && (count as u64) > MAX_DECODE_BYTES / (size_of::<T>() as u64))
+        {
+            return Err(Error::DecodeLimit);
+        }
+        if count > cursor.len() {
+            return Err(Error::BufferTooSmall);
+        }
+        let mut vec = Vec::with_capacity(count);
+        for _ in 0..count {
+            let before = cursor.len();
+            vec.push(unmarshaler(&mut cursor, depth)?);
+            if cursor.len() >= before {
+                return Err(Error::InvalidProgress);
+            }
+        }
+        Ok(vec)
+    })();
+    depth.leave();
+    let vec = res?;
+    *reader = cursor;
+    Ok(vec)
+}
+
+/// Unmarshals `dst.len()` consecutive elements directly into `dst` under a shared decode depth budget.
+pub fn unmarshal_array_into_with_depth<T>(
+    reader: &mut &[u8],
+    dst: &mut [T],
+    depth: &mut DecodeDepth,
+    mut unmarshaler: impl FnMut(&mut &[u8], &mut DecodeDepth) -> Result<T>,
+) -> Result<()> {
+    depth.enter()?;
+    let count = dst.len();
+    let mut cursor = *reader;
+    let res = (|| {
+        if (count as u64) > MAX_DECODE_ELEMENTS
+            || (size_of::<T>() != 0 && (count as u64) > MAX_DECODE_BYTES / (size_of::<T>() as u64))
+        {
+            return Err(Error::DecodeLimit);
+        }
+        if count > cursor.len() {
+            return Err(Error::BufferTooSmall);
+        }
+        for slot in dst.iter_mut() {
+            let before = cursor.len();
+            *slot = unmarshaler(&mut cursor, depth)?;
+            if cursor.len() >= before {
+                return Err(Error::InvalidProgress);
+            }
+        }
+        Ok(())
+    })();
+    depth.leave();
+    res?;
     *reader = cursor;
     Ok(())
 }

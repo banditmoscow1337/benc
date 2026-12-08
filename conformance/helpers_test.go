@@ -318,6 +318,10 @@ func referenceWireHex(t *testing.T, root string) string {
 			refWireErr = err
 			return
 		}
+		if err := gen.Tests(); err != nil {
+			refWireErr = err
+			return
+		}
 
 		goDir := filepath.Join(dir, "gopkg")
 		if err := os.MkdirAll(goDir, 0o755); err != nil {
@@ -327,6 +331,7 @@ func referenceWireHex(t *testing.T, root string) string {
 		for _, pair := range [][2]string{
 			{modelPath, filepath.Join(goDir, "model.go")},
 			{filepath.Join(dir, "model_benc.go"), filepath.Join(goDir, "model_benc.go")},
+			{filepath.Join(dir, "model_benc_test.go"), filepath.Join(goDir, "model_benc_test.go")},
 			{filepath.Join(root, "testdata", "conformance", "values", "value_test.go"), filepath.Join(goDir, "value_test.go")},
 		} {
 			data, err := os.ReadFile(pair[0])

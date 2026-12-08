@@ -98,4 +98,27 @@ for (const [language, b] of Object.entries(runtimes)) {
     assert.throws(() => b.marshalUint(0, new Uint8Array(0), 128n), b.ErrBufTooSmall);
     assert.throws(() => b.unmarshalByte(-1, Uint8Array.of(7)), b.ErrBufTooSmall);
   });
+  test(`${language}: fixed arrays, byte arrays, progress, and depth budget`, () => {
+    const arr = [1, -2];
+    const buf = new Uint8Array(b.sizeArray(arr, b.sizeInt32));
+    assert.equal(b.marshalArray(0, buf, arr, b.marshalInt32), 8);
+    assert.equal(b.skipArray(0, buf, 2, b.skipInt32), 8);
+    assert.deepEqual(b.unmarshalArray(0, buf, 2, b.unmarshalInt32), [8, arr]);
+
+    const raw = new Uint8Array([0x41, 0x42, 0x43]);
+    const rawBuf = new Uint8Array(b.sizeByteArray(raw.length));
+    assert.equal(b.marshalByteArray(0, rawBuf, raw), 3);
+    assert.equal(b.skipByteArray(0, rawBuf, 3), 3);
+    assert.deepEqual(b.unmarshalByteArray(0, rawBuf, 3), [3, raw]);
+
+    const one = new Uint8Array([1, 7, 1, 1, 1, 1]);
+    assert.throws(() => b.skipSlice(0, one, (off) => off), err => err === b.ErrInvalidData);
+
+    const budget = b.newDecodeDepth(16);
+    const deep = new Uint8Array(18).fill(1);
+    const recSkip = (off, data, d) => b.skipPointerWithDepth(off, data, d, recSkip);
+    assert.throws(() => b.skipPointerWithDepth(0, deep, budget, recSkip), err => err === b.ErrDecodeLimit);
+    const shallow = new Uint8Array([1, 0]);
+    assert.equal(b.skipPointerWithDepth(0, shallow, budget, recSkip), 2);
+  });
 }

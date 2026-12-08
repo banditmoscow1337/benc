@@ -25,6 +25,30 @@ class BstdInvalidUnmarshalerException(message: String) : BstdException(message)
 /** Thrown when a list or map is missing the expected 4-byte terminator sequence. */
 class BstdInvalidTerminatorException(message: String = "Invalid or missing terminator sequence") : BstdException(message)
 
+/** Thrown when a decode resource limit (bytes, elements, or nesting depth) is exceeded. */
+class BstdDecodeLimitException(message: String = "Decode resource limit exceeded") : BstdException(message)
+
+/** Per-operation recursion budget for nested composite decoders. */
+class DecodeDepth(private val maxDepth: Int = Bstd.MAX_DECODE_DEPTH) {
+    private var depth: Int = 0
+
+    init {
+        require(maxDepth > 0) { "benc: decode depth must be positive" }
+    }
+
+    internal fun enter() {
+        if (depth >= maxDepth) throw BstdDecodeLimitException()
+        depth++
+    }
+
+    internal fun leave() {
+        if (depth > 0) depth--
+    }
+}
+
+typealias DepthSkipFunc = (b: ByteArray, n: Int, d: DecodeDepth) -> Int
+typealias DepthUnmarshalFunc<T> = (b: ByteArray, n: Int, d: DecodeDepth) -> Pair<Int, T>
+
 
 // --- Functional Type Aliases for Clarity ---
 
@@ -48,8 +72,9 @@ typealias SkipFunc = (b: ByteArray, n: Int) -> Int
 object Bstd {
     private const val MAX_VARINT_LEN_64 = 10 // Max bytes for a 64-bit varint
     private val TERMINATOR_BYTES = byteArrayOf(1, 1, 1, 1)
-    private const val MAX_DECODE_BYTES = 64 * 1024 * 1024
-    private const val MAX_DECODE_ELEMENTS = 1_048_576
+    const val MAX_DECODE_BYTES = 64 * 1024 * 1024
+    const val MAX_DECODE_ELEMENTS = 1_048_576
+    const val MAX_DECODE_DEPTH = 128
 
     // --- Private Helpers ---
 
@@ -77,9 +102,13 @@ object Bstd {
 
     private fun checkedCount(b: ByteArray, n: Int, count: ULong, minimum: Int = 1): Int {
         if (count > MAX_DECODE_ELEMENTS.toULong()) throw BstdOverflowException()
-        checkBounds(b, n, 0)
-        if (count > ((b.size - n) / minimum).toULong()) throw BstdBufferTooSmallException()
+        checkBounds(b, n, TERMINATOR_BYTES.size)
+        if (count > ((b.size - n - TERMINATOR_BYTES.size) / minimum).toULong()) throw BstdBufferTooSmallException()
         return count.toInt()
+    }
+
+    private fun requireProgress(before: Int, after: Int, b: ByteArray) {
+        if (after <= before || after > b.size) throw BstdException("check for a mistake in the unmarshal process")
     }
 
     private fun checkTerminator(b: ByteArray, n: Int): Int {
@@ -169,7 +198,9 @@ object Bstd {
         val count = checkedCount(b, countN, elementCount)
         var currentN = countN
         for (i in 0 until count) {
+            val before = currentN
             currentN = skipElement(b, currentN)
+            requireProgress(before, currentN, b)
         }
         return checkTerminator(b, currentN)
     }
@@ -210,7 +241,9 @@ object Bstd {
         var currentN = countN
         val resultList = ArrayList<T>(s)
         for (i in 0 until s) {
+            val before = currentN
             val (nextN, element) = unmarshaler(b, currentN)
+            requireProgress(before, nextN, b)
             resultList.add(element)
             currentN = nextN
         }
@@ -226,8 +259,12 @@ object Bstd {
         val count = checkedCount(b, countN, pairCount, 2)
         var currentN = countN
         for (i in 0 until count) {
+            val beforeKey = currentN
             currentN = skipKey(b, currentN)
+            requireProgress(beforeKey, currentN, b)
+            val beforeVal = currentN
             currentN = skipValue(b, currentN)
+            requireProgress(beforeVal, currentN, b)
         }
         return checkTerminator(b, currentN)
     }
@@ -271,7 +308,9 @@ object Bstd {
         val resultMap = LinkedHashMap<K, V>(s)
         for (i in 0 until s) {
             val (keyN, key) = keyUnmarshaler(b, currentN)
+            requireProgress(currentN, keyN, b)
             val (valueN, value) = valueUnmarshaler(b, keyN)
+            requireProgress(keyN, valueN, b)
             if (resultMap.containsKey(key)) throw BstdException("duplicate map key")
             resultMap[key] = value
             currentN = valueN
@@ -546,7 +585,10 @@ object Bstd {
     @JvmStatic
     fun skipPointer(b: ByteArray, n: Int, skipElement: SkipFunc): Int {
         val (newN, hasValue) = unmarshalBoolean(b, n)
-        return if (hasValue) skipElement(b, newN) else newN
+        if (!hasValue) return newN
+        val after = skipElement(b, newN)
+        requireProgress(newN, after, b)
+        return after
     }
 
     /** Returns the bytes needed to marshal a nullable value. */
@@ -566,6 +608,131 @@ object Bstd {
     @JvmStatic
     fun <T : Any> unmarshalPointer(b: ByteArray, n: Int, unmarshaler: UnmarshalFunc<T>): Pair<Int, T?> {
         val (newN, hasValue) = unmarshalBoolean(b, n)
-        return if (hasValue) unmarshaler(b, newN) else newN to null
+        if (!hasValue) return newN to null
+        val (after, value) = unmarshaler(b, newN)
+        requireProgress(newN, after, b)
+        return after to value
     }
+
+    // --- Varint Skip Aliases ---
+
+    @JvmStatic fun skipUint(b: ByteArray, n: Int): Int = skipVarint(b, n)
+    @JvmStatic fun skipInt(b: ByteArray, n: Int): Int = skipVarint(b, n)
+
+    // --- Fixed-size Array ([N]T) & Byte Array ([N]byte) ---
+
+    @JvmStatic
+    fun <T> sizeArray(arr: List<T>, sizer: SizeFunc<T>): Int = arr.sumOf(sizer)
+
+    @JvmStatic
+    fun <T> marshalArray(b: ByteArray, n: Int, arr: List<T>, marshaler: MarshalFunc<T>): Int {
+        var currentN = n
+        arr.forEach { element -> currentN = marshaler(b, currentN, element) }
+        return currentN
+    }
+
+    @JvmStatic
+    fun <T> unmarshalArray(b: ByteArray, n: Int, count: Int, unmarshaler: UnmarshalFunc<T>): Pair<Int, List<T>> {
+        if (count < 0 || count > MAX_DECODE_ELEMENTS) throw BstdOverflowException()
+        checkBounds(b, n, 0)
+        if (count > b.size - n) throw BstdBufferTooSmallException()
+        var currentN = n
+        val resultList = ArrayList<T>(count)
+        for (i in 0 until count) {
+            val before = currentN
+            val (nextN, element) = unmarshaler(b, currentN)
+            requireProgress(before, nextN, b)
+            resultList.add(element)
+            currentN = nextN
+        }
+        return currentN to resultList
+    }
+
+    @JvmStatic
+    fun skipArray(b: ByteArray, n: Int, count: Int, skipElement: SkipFunc): Int {
+        if (count < 0 || count > MAX_DECODE_ELEMENTS) throw BstdOverflowException()
+        checkBounds(b, n, 0)
+        if (count > b.size - n) throw BstdBufferTooSmallException()
+        var currentN = n
+        for (i in 0 until count) {
+            val before = currentN
+            currentN = skipElement(b, currentN)
+            requireProgress(before, currentN, b)
+        }
+        return currentN
+    }
+
+    @JvmStatic fun sizeByteArray(len: Int): Int = len
+
+    @JvmStatic
+    fun marshalByteArray(b: ByteArray, n: Int, src: ByteArray): Int {
+        checkBounds(b, n, src.size)
+        src.copyInto(b, n)
+        return n + src.size
+    }
+
+    @JvmStatic
+    fun unmarshalByteArray(b: ByteArray, n: Int, len: Int): Pair<Int, ByteArray> {
+        if (len < 0 || len > MAX_DECODE_BYTES) throw BstdOverflowException()
+        checkBounds(b, n, len)
+        return (n + len) to b.copyOfRange(n, n + len)
+    }
+
+    @JvmStatic
+    fun skipByteArray(b: ByteArray, n: Int, len: Int): Int {
+        if (len < 0 || len > MAX_DECODE_BYTES) throw BstdOverflowException()
+        checkBounds(b, n, len)
+        return n + len
+    }
+
+    // --- Depth-Aware Composite Decoders ---
+
+    private inline fun <R> withDepth(depth: DecodeDepth, block: () -> R): R {
+        depth.enter()
+        return try {
+            block()
+        } finally {
+            depth.leave()
+        }
+    }
+
+    @JvmStatic
+    fun skipSliceWithDepth(b: ByteArray, n: Int, depth: DecodeDepth, skipElement: DepthSkipFunc): Int =
+        withDepth(depth) { skipSlice(b, n) { buf, off -> skipElement(buf, off, depth) } }
+
+    @JvmStatic
+    fun <T> unmarshalSliceWithDepth(b: ByteArray, n: Int, depth: DecodeDepth, unmarshaler: DepthUnmarshalFunc<T>): Pair<Int, List<T>> =
+        withDepth(depth) { unmarshalSlice(b, n) { buf, off -> unmarshaler(buf, off, depth) } }
+
+    @JvmStatic
+    fun skipMapWithDepth(b: ByteArray, n: Int, depth: DecodeDepth, skipKey: DepthSkipFunc, skipValue: DepthSkipFunc): Int =
+        withDepth(depth) {
+            skipMap(b, n,
+                { buf, off -> skipKey(buf, off, depth) },
+                { buf, off -> skipValue(buf, off, depth) })
+        }
+
+    @JvmStatic
+    fun <K, V> unmarshalMapWithDepth(b: ByteArray, n: Int, depth: DecodeDepth, keyUnmarshaler: DepthUnmarshalFunc<K>, valueUnmarshaler: DepthUnmarshalFunc<V>): Pair<Int, Map<K, V>> =
+        withDepth(depth) {
+            unmarshalMap(b, n,
+                { buf, off -> keyUnmarshaler(buf, off, depth) },
+                { buf, off -> valueUnmarshaler(buf, off, depth) })
+        }
+
+    @JvmStatic
+    fun skipPointerWithDepth(b: ByteArray, n: Int, depth: DecodeDepth, skipElement: DepthSkipFunc): Int =
+        withDepth(depth) { skipPointer(b, n) { buf, off -> skipElement(buf, off, depth) } }
+
+    @JvmStatic
+    fun <T : Any> unmarshalPointerWithDepth(b: ByteArray, n: Int, depth: DecodeDepth, unmarshaler: DepthUnmarshalFunc<T>): Pair<Int, T?> =
+        withDepth(depth) { unmarshalPointer(b, n) { buf, off -> unmarshaler(buf, off, depth) } }
+
+    @JvmStatic
+    fun skipArrayWithDepth(b: ByteArray, n: Int, count: Int, depth: DecodeDepth, skipElement: DepthSkipFunc): Int =
+        withDepth(depth) { skipArray(b, n, count) { buf, off -> skipElement(buf, off, depth) } }
+
+    @JvmStatic
+    fun <T> unmarshalArrayWithDepth(b: ByteArray, n: Int, count: Int, depth: DecodeDepth, unmarshaler: DepthUnmarshalFunc<T>): Pair<Int, List<T>> =
+        withDepth(depth) { unmarshalArray(b, n, count) { buf, off -> unmarshaler(buf, off, depth) } }
 }

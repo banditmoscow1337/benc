@@ -59,7 +59,8 @@ func (g *generator) generateCppStruct(ts *ast.TypeSpec) error {
 		g.printf("struct %s : %s {\n", name, g.toCppType(m))
 		g.printf("\tstd::size_t Size() const { return %s; }\n", g.getSizeExpr(m, "*this"))
 		g.printf("\tstd::size_t Marshal(std::span<std::byte> b,std::size_t n) const { return %s; }\n", g.getMarshalExpr(m, "n", "b", "*this"))
-		g.printf("\tbstd::SkipResult Unmarshal(std::span<const std::byte> b,std::size_t n) { auto r = %s; if(auto* e=std::get_if<bstd::Error>(&r)) return *e; auto& item=std::get<bstd::UnmarshalResult<%s>>(r); this->swap(item.value); return item.new_offset; }\n", g.getUnmarshalExpr(m, "n", "b"), g.toCppType(m))
+		g.printf("\tbstd::SkipResult Unmarshal(std::span<const std::byte> b,std::size_t n) { bstd::DecodeDepth d{}; return UnmarshalWithDepth(b, n, d); }\n")
+		g.printf("\tbstd::SkipResult UnmarshalWithDepth(std::span<const std::byte> b,std::size_t n,bstd::DecodeDepth& d) { (void)d; auto r = %s; if(auto* e=std::get_if<bstd::Error>(&r)) return *e; auto& item=std::get<bstd::UnmarshalResult<%s>>(r); this->swap(item.value); return item.new_offset; }\n", g.getUnmarshalExpr(m, "n", "b", "d"), g.toCppType(m))
 		g.printf("};\n\n")
 		return nil
 	}
@@ -97,20 +98,28 @@ func (g *generator) generateCppStruct(ts *ast.TypeSpec) error {
 	g.printf("\t\treturn n;\n")
 	g.printf("\t}\n\n")
 
-	// Unmarshal Method
+	// Unmarshal Methods
 	// Returns bstd::Result<size_t> (new offset or error)
 	g.printf("\tbstd::SkipResult Unmarshal(std::span<const std::byte> b, std::size_t n) {\n")
+	g.printf("\t\tbstd::DecodeDepth d{};\n")
+	g.printf("\t\treturn UnmarshalWithDepth(b, n, d);\n")
+	g.printf("\t}\n\n")
+
+	g.printf("\tbstd::SkipResult UnmarshalWithDepth(std::span<const std::byte> b, std::size_t n, bstd::DecodeDepth& d) {\n")
+	g.printf("\t\t(void)d;\n")
+	g.printf("\t\t%s tmp{};\n", name)
 	for _, field := range supportedFields {
 		for _, fName := range field.Names {
 			g.printf("\t\t{\n")
-			g.printf("\t\t\tauto res = %s;\n", g.getUnmarshalExpr(field.Type, "n", "b"))
+			g.printf("\t\t\tauto res = %s;\n", g.getUnmarshalExpr(field.Type, "n", "b", "d"))
 			g.printf("\t\t\tif (auto* err = std::get_if<bstd::Error>(&res)) return *err;\n")
 			g.printf("\t\t\tauto& [val, off] = std::get<bstd::UnmarshalResult<%s>>(res);\n", g.toCppType(field.Type))
-			g.printf("\t\t\tthis->%s = std::move(val);\n", fName.Name)
+			g.printf("\t\t\ttmp.%s = std::move(val);\n", fName.Name)
 			g.printf("\t\t\tn = off;\n")
 			g.printf("\t\t}\n")
 		}
 	}
+	g.printf("\t\t*this = std::move(tmp);\n")
 	g.printf("\t\treturn n;\n")
 	g.printf("\t}\n")
 
@@ -242,7 +251,11 @@ func (g *generator) getSizeExpr(expr ast.Expr, val string) string {
 		return fmt.Sprintf("bstd::size_pointer(%s, %s)", val, subSizer)
 	case *ast.ArrayType:
 		if t.Len != nil {
-			return fmt.Sprintf("([&] { std::size_t s=0; for(const auto& x: %s) { (void)x; s += %s; } return s; }())", val, g.getSizeExpr(t.Elt, "x"))
+			if g.toCppType(t.Elt) == "uint8_t" {
+				return fmt.Sprintf("bstd::size_byte_array(%s)", g.ExprToString(t.Len))
+			}
+			cType := g.toCppType(t.Elt)
+			return fmt.Sprintf("bstd::size_array<%s>(std::span<const %s>(%s), %s)", cType, cType, val, g.makeLambdaSizer(t.Elt))
 		}
 		if g.toCppType(t.Elt) == "uint8_t" {
 			// Cast vector<byte> to span<byte> for sizing logic, or just use size_bytes
@@ -290,7 +303,11 @@ func (g *generator) getMarshalExpr(expr ast.Expr, n, buf, val string) string {
 		return fmt.Sprintf("bstd::marshal_pointer(%s, %s, %s, %s)", buf, n, val, lam)
 	case *ast.ArrayType:
 		if t.Len != nil {
-			return fmt.Sprintf("([&] { for(const auto& x: %s) %s = %s; return %s; }())", val, n, g.getMarshalExpr(t.Elt, n, buf, "x"), n)
+			if g.toCppType(t.Elt) == "uint8_t" {
+				return fmt.Sprintf("bstd::marshal_byte_array(%s, %s, std::as_bytes(std::span<const uint8_t>(%s)))", buf, n, val)
+			}
+			cType := g.toCppType(t.Elt)
+			return fmt.Sprintf("bstd::marshal_array<%s>(%s, %s, std::span<const %s>(%s), %s)", cType, buf, n, cType, val, g.makeLambdaMarshaler(t.Elt))
 		}
 		if g.toCppType(t.Elt) == "uint8_t" { // Special case for bytes
 			// vector<byte> to span<byte> conversion happens implicitly
@@ -306,15 +323,10 @@ func (g *generator) getMarshalExpr(expr ast.Expr, n, buf, val string) string {
 	return n
 }
 
-func (g *generator) getUnmarshalExpr(expr ast.Expr, n, buf string) string {
+func (g *generator) getUnmarshalExpr(expr ast.Expr, n, buf, depth string) string {
 	typeName := g.ExprToString(expr)
 	if _, ok := g.TypeSpecs[typeName]; ok {
-		// Structs have Unmarshal method that returns Result<size_t>
-		// We need to wrap it to match functional style: (b, n) -> Result<T>
-		// Actually, generated Unmarshal method on struct returns new offset.
-		// Wait, std.hpp unmarshal helpers return UnmarshalResult<T> {val, off}.
-		// For structs, we probably want to instantiate T, call T.Unmarshal, return {T, off}.
-		return fmt.Sprintf("[](std::span<const std::byte> b, std::size_t n) -> bstd::Result<%s> { %s v; auto r = v.Unmarshal(b, n); if(auto* e = std::get_if<bstd::Error>(&r)) return *e; return bstd::UnmarshalResult<%s>{std::move(v), std::get<std::size_t>(r)}; }(%s, %s)", typeName, typeName, typeName, buf, n)
+		return fmt.Sprintf("[](std::span<const std::byte> b, std::size_t n, bstd::DecodeDepth& d) -> bstd::Result<%s> { %s v{}; auto r = v.UnmarshalWithDepth(b, n, d); if(auto* e = std::get_if<bstd::Error>(&r)) return *e; return bstd::UnmarshalResult<%s>{std::move(v), std::get<std::size_t>(r)}; }(%s, %s, %s)", typeName, typeName, typeName, buf, n, depth)
 	}
 
 	switch t := expr.(type) {
@@ -339,22 +351,26 @@ func (g *generator) getUnmarshalExpr(expr ast.Expr, n, buf string) string {
 		return "bstd::Error::BufferTooSmall"
 	case *ast.StarExpr:
 		lam := g.makeLambdaUnmarshaler(t.X)
-		return fmt.Sprintf("bstd::unmarshal_pointer<%s>(%s, %s, %s)", g.toCppType(t.X), buf, n, lam)
+		return fmt.Sprintf("bstd::unmarshal_pointer_with_depth<%s>(%s, %s, %s, %s)", g.toCppType(t.X), buf, n, depth, lam)
 	case *ast.ArrayType:
 		if t.Len != nil {
 			cType := g.toCppType(t.Elt)
 			arrayType := g.toCppType(t)
-			return fmt.Sprintf("[](std::span<const std::byte> b,std::size_t n) -> bstd::Result<%s> { %s a{}; for(auto& v:a) { auto r=%s; if(auto* e=std::get_if<bstd::Error>(&r)) return *e; auto& item=std::get<bstd::UnmarshalResult<%s>>(r); v=std::move(item.value); n=item.new_offset; } return bstd::UnmarshalResult<%s>{std::move(a),n}; }(%s,%s)", arrayType, arrayType, g.getUnmarshalExpr(t.Elt, "n", "b"), cType, arrayType, buf, n)
+			if cType == "uint8_t" {
+				return fmt.Sprintf("[](std::span<const std::byte> b,std::size_t n) -> bstd::Result<%s> { %s a{}; auto r=bstd::unmarshal_byte_array(b,n,std::as_writable_bytes(std::span<uint8_t>(a))); if(auto* e=std::get_if<bstd::Error>(&r)) return *e; return bstd::UnmarshalResult<%s>{std::move(a),std::get<std::size_t>(r)}; }(%s,%s)", arrayType, arrayType, arrayType, buf, n)
+			}
+			lam := g.makeLambdaUnmarshaler(t.Elt)
+			return fmt.Sprintf("[](std::span<const std::byte> b,std::size_t n,bstd::DecodeDepth& d) -> bstd::Result<%s> { %s a{}; auto r=bstd::unmarshal_array_with_depth<%s>(b,n,std::span<%s>(a),d,%s); if(auto* e=std::get_if<bstd::Error>(&r)) return *e; return bstd::UnmarshalResult<%s>{std::move(a),std::get<std::size_t>(r)}; }(%s,%s,%s)", arrayType, arrayType, cType, cType, lam, arrayType, buf, n, depth)
 		}
 		if g.toCppType(t.Elt) == "uint8_t" {
 			return fmt.Sprintf("bstd::unmarshal_bytes_copied(%s, %s)", buf, n)
 		}
 		lam := g.makeLambdaUnmarshaler(t.Elt)
-		return fmt.Sprintf("bstd::unmarshal_slice<%s>(%s, %s, %s)", g.toCppType(t.Elt), buf, n, lam)
+		return fmt.Sprintf("bstd::unmarshal_slice_with_depth<%s>(%s, %s, %s, %s)", g.toCppType(t.Elt), buf, n, depth, lam)
 	case *ast.MapType:
 		kLam := g.makeLambdaUnmarshaler(t.Key)
 		vLam := g.makeLambdaUnmarshaler(t.Value)
-		return fmt.Sprintf("bstd::unmarshal_map<%s, %s>(%s, %s, %s, %s)", g.toCppType(t.Key), g.toCppType(t.Value), buf, n, kLam, vLam)
+		return fmt.Sprintf("bstd::unmarshal_map_with_depth<%s, %s>(%s, %s, %s, %s, %s)", g.toCppType(t.Key), g.toCppType(t.Value), buf, n, depth, kLam, vLam)
 	}
 	return ""
 }
@@ -374,8 +390,8 @@ func (g *generator) makeLambdaMarshaler(t ast.Expr) string {
 }
 
 func (g *generator) makeLambdaUnmarshaler(t ast.Expr) string {
-	// std.hpp expects: (span, size) -> Result<T>
-	return fmt.Sprintf("[](std::span<const std::byte> b, std::size_t n) { return %s; }", g.getUnmarshalExpr(t, "n", "b"))
+	// std.hpp expects: (span, size, DecodeDepth&) -> Result<T>
+	return fmt.Sprintf("[](std::span<const std::byte> b, std::size_t n, bstd::DecodeDepth& d) { (void)d; return %s; }", g.getUnmarshalExpr(t, "n", "b", "d"))
 }
 
 func (g *generator) printf(format string, args ...interface{}) {

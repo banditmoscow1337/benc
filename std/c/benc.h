@@ -166,6 +166,19 @@ bstd_status bstd_unmarshal_pointer_alloc_ex(const uint8_t* buf, size_t buf_len, 
 void bstd_free_pointer(void* ptr, bstd_free_fn element_freer);
 
 
+// --- Fixed-size Array ([N]T) ---
+size_t bstd_size_array(const void* array, size_t count, size_t element_stride, bstd_size_fn element_sizer);
+bstd_status bstd_skip_array(const uint8_t* buf, size_t buf_len, size_t* offset, size_t count, bstd_skip_fn element_skipper);
+bstd_status bstd_marshal_array(uint8_t* buf, size_t buf_len, size_t* offset, const void* array, size_t count, size_t element_stride, bstd_marshal_fn element_marshaler);
+bstd_status bstd_unmarshal_array(const uint8_t* buf, size_t buf_len, size_t* offset, void* dst, size_t count, size_t element_size, bstd_unmarshal_fn element_unmarshaler);
+bstd_status bstd_unmarshal_array_ex(const uint8_t* buf, size_t buf_len, size_t* offset, void* dst, size_t count, size_t element_size, bstd_unmarshal_fn element_unmarshaler, bstd_free_fn element_freer);
+
+// --- Fixed-size Byte Array ([N]byte) ---
+size_t bstd_size_byte_array(size_t len);
+bstd_status bstd_skip_byte_array(const uint8_t* buf, size_t buf_len, size_t* offset, size_t len);
+bstd_status bstd_marshal_byte_array(uint8_t* buf, size_t buf_len, size_t* offset, const uint8_t* src, size_t len);
+bstd_status bstd_unmarshal_byte_array(const uint8_t* buf, size_t buf_len, size_t* offset, uint8_t* dst, size_t len);
+
 // --- Slice ---
 size_t bstd_size_slice(const void* slice, size_t count, size_t element_stride, bstd_size_fn element_sizer);
 size_t bstd_size_fixed_slice(size_t count, size_t fixed_element_size);
@@ -213,6 +226,8 @@ bstd_status bstd_unmarshal_uint64(const uint8_t* buf, size_t buf_len, size_t* of
 // --- Unsigned Integer (Varint) ---
 size_t bstd_size_uint(uintptr_t value);
 bstd_status bstd_skip_varint(const uint8_t* buf, size_t buf_len, size_t* offset);
+bstd_status bstd_skip_uint(const uint8_t* buf, size_t buf_len, size_t* offset);
+bstd_status bstd_skip_int(const uint8_t* buf, size_t buf_len, size_t* offset);
 bstd_status bstd_marshal_uint(uint8_t* buf, size_t buf_len, size_t* offset, uintptr_t value);
 bstd_status bstd_unmarshal_uint(const uint8_t* buf, size_t buf_len, size_t* offset, uintptr_t* out_value);
 
@@ -994,6 +1009,140 @@ void bstd_free_pointer(void* ptr, bstd_free_fn element_freer) {
         element_freer(ptr);
     }
     free(ptr);
+}
+
+// --- Fixed-size Array ([N]T) ---
+size_t bstd_size_array(const void* array, size_t count, size_t element_stride, bstd_size_fn element_sizer) {
+    if (!element_sizer) return 0;
+    if (count && (!array || element_stride > SIZE_MAX / count)) return 0;
+    size_t s = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!bstd_size_add(&s, element_sizer((const uint8_t*)array + i * element_stride))) return 0;
+    }
+    return s;
+}
+
+static bstd_status bstd_skip_array_impl(const uint8_t* buf, size_t buf_len, size_t* offset, size_t count, bstd_skip_fn element_skipper) {
+    if (!offset || !element_skipper) return BSTD_ERR_INVALID_ARGUMENT;
+    if (!bstd_has_bytes(buf_len, *offset, 0)) return BSTD_ERR_BUF_TOO_SMALL;
+    if (count > BSTD_MAX_DECODE_ELEMENTS) return BSTD_ERR_DECODE_LIMIT;
+    if (count > buf_len - *offset) return BSTD_ERR_BUF_TOO_SMALL;
+
+    size_t initial_offset = *offset;
+    for (size_t i = 0; i < count; ++i) {
+        size_t before = *offset;
+        bstd_status status = element_skipper(buf, buf_len, offset);
+        if (status != BSTD_OK) {
+            *offset = initial_offset;
+            return status;
+        }
+        if (*offset <= before || *offset > buf_len) {
+            *offset = initial_offset;
+            return BSTD_ERR_INVALID_ARGUMENT;
+        }
+    }
+    return BSTD_OK;
+}
+
+bstd_status bstd_skip_array(const uint8_t* buf, size_t buf_len, size_t* offset, size_t count, bstd_skip_fn element_skipper) {
+    if (!bstd_enter_depth()) return BSTD_ERR_DECODE_LIMIT;
+    bstd_status status = bstd_skip_array_impl(buf, buf_len, offset, count, element_skipper);
+    --bstd_decode_depth;
+    return status;
+}
+
+bstd_status bstd_marshal_array(uint8_t* buf, size_t buf_len, size_t* offset, const void* array, size_t count, size_t element_stride, bstd_marshal_fn element_marshaler) {
+    if (!offset || !element_marshaler) return BSTD_ERR_INVALID_ARGUMENT;
+    if (count && !array) return BSTD_ERR_INVALID_ARGUMENT;
+    if (!bstd_has_bytes(buf_len, *offset, 0)) return BSTD_ERR_BUF_TOO_SMALL;
+
+    size_t initial_offset = *offset;
+    for (size_t i = 0; i < count; ++i) {
+        const void* element = (const uint8_t*)array + i * element_stride;
+        bstd_status status = element_marshaler(buf, buf_len, offset, element);
+        if (status != BSTD_OK) {
+            *offset = initial_offset;
+            return status;
+        }
+    }
+    return BSTD_OK;
+}
+
+static bstd_status bstd_unmarshal_array_ex_impl(const uint8_t* buf, size_t buf_len, size_t* offset, void* dst, size_t count, size_t element_size, bstd_unmarshal_fn element_unmarshaler, bstd_free_fn element_freer) {
+    if (!offset || !element_unmarshaler || (count && (!dst || !element_size))) return BSTD_ERR_INVALID_ARGUMENT;
+    if (!bstd_has_bytes(buf_len, *offset, 0)) return BSTD_ERR_BUF_TOO_SMALL;
+    if (count > BSTD_MAX_DECODE_ELEMENTS) return BSTD_ERR_DECODE_LIMIT;
+    if (count > buf_len - *offset) return BSTD_ERR_BUF_TOO_SMALL;
+
+    size_t initial_offset = *offset;
+    if (count > 0) {
+        memset(dst, 0, count * element_size);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        void* element = (uint8_t*)dst + i * element_size;
+        size_t before = *offset;
+        bstd_status status = element_unmarshaler(buf, buf_len, offset, element);
+        if (status == BSTD_OK && (*offset <= before || *offset > buf_len)) status = BSTD_ERR_INVALID_ARGUMENT;
+        if (status != BSTD_OK) {
+            if (element_freer) {
+                for (size_t j = 0; j <= i; ++j) {
+                    element_freer((uint8_t*)dst + j * element_size);
+                }
+            }
+            if (count > 0) memset(dst, 0, count * element_size);
+            *offset = initial_offset;
+            return status;
+        }
+    }
+    return BSTD_OK;
+}
+
+bstd_status bstd_unmarshal_array_ex(const uint8_t* buf, size_t buf_len, size_t* offset, void* dst, size_t count, size_t element_size, bstd_unmarshal_fn element_unmarshaler, bstd_free_fn element_freer) {
+    if (!bstd_enter_depth()) return BSTD_ERR_DECODE_LIMIT;
+    bstd_status status = bstd_unmarshal_array_ex_impl(buf, buf_len, offset, dst, count, element_size, element_unmarshaler, element_freer);
+    --bstd_decode_depth;
+    return status;
+}
+
+bstd_status bstd_unmarshal_array(const uint8_t* buf, size_t buf_len, size_t* offset, void* dst, size_t count, size_t element_size, bstd_unmarshal_fn element_unmarshaler) {
+    return bstd_unmarshal_array_ex(buf, buf_len, offset, dst, count, element_size, element_unmarshaler, NULL);
+}
+
+// --- Fixed-size Byte Array ([N]byte) ---
+size_t bstd_size_byte_array(size_t len) {
+    return len;
+}
+
+bstd_status bstd_skip_byte_array(const uint8_t* buf, size_t buf_len, size_t* offset, size_t len) {
+    (void)buf;
+    if (!offset) return BSTD_ERR_INVALID_ARGUMENT;
+    if (!bstd_has_bytes(buf_len, *offset, len)) return BSTD_ERR_BUF_TOO_SMALL;
+    *offset += len;
+    return BSTD_OK;
+}
+
+bstd_status bstd_marshal_byte_array(uint8_t* buf, size_t buf_len, size_t* offset, const uint8_t* src, size_t len) {
+    if (!offset || (len && !src)) return BSTD_ERR_INVALID_ARGUMENT;
+    if (!bstd_has_bytes(buf_len, *offset, len)) return BSTD_ERR_BUF_TOO_SMALL;
+    if (len > 0) memcpy(buf + *offset, src, len);
+    *offset += len;
+    return BSTD_OK;
+}
+
+bstd_status bstd_unmarshal_byte_array(const uint8_t* buf, size_t buf_len, size_t* offset, uint8_t* dst, size_t len) {
+    if (!offset || (len && !dst)) return BSTD_ERR_INVALID_ARGUMENT;
+    if (!bstd_has_bytes(buf_len, *offset, len)) return BSTD_ERR_BUF_TOO_SMALL;
+    if (len > 0) memcpy(dst, buf + *offset, len);
+    *offset += len;
+    return BSTD_OK;
+}
+
+bstd_status bstd_skip_uint(const uint8_t* buf, size_t buf_len, size_t* offset) {
+    return bstd_skip_varint(buf, buf_len, offset);
+}
+
+bstd_status bstd_skip_int(const uint8_t* buf, size_t buf_len, size_t* offset) {
+    return bstd_skip_varint(buf, buf_len, offset);
 }
 
 // --- Fixed-size type implementations ---

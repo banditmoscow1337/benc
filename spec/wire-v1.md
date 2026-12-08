@@ -46,15 +46,19 @@ and `BSTD_MAX_DECODE_DEPTH` before including `benc.h`. The historical C
 `_alloc` entrypoints without a freer are suitable only for plain elements
 without nested ownership when errors are possible; use their `_alloc_ex`
 versions with cleanup callbacks for owned strings, pointers, slices and maps.
-For Go recursive declarations, create `NewDecodeDepth(128)` and use the
-`...WithDepth` entrypoints, forwarding the same budget through each nested
-callback. The historical Go callbacks cannot pass this state automatically;
-generated decoders must adopt the state-aware entrypoints before their
-recursive inputs have an enforceable depth limit. This is an API limitation,
-not a wire-format change.
+For recursive declarations, every runtime now provides a depth budget defaulting
+to `128` nested composite calls: C enforces `BSTD_MAX_DECODE_DEPTH` via a
+thread-local counter, while Go, C++, JavaScript/TypeScript, Python, Rust, Java,
+Kotlin, Scala, Swift, and C# expose a per-operation `DecodeDepth` budget and
+`...WithDepth` / `..._with_depth` composite entrypoints (forwarding the same
+budget through each nested callback). Historical non-depth callbacks remain
+available for compatibility and verify forward cursor progress on every
+element, key/value, or pointer callback.
 
-The same per-field byte and element limits are used by the other runtime
-decoders. JavaScript and TypeScript return `bigint` for decoded `int` and
+The same per-field byte (`64 MiB`), element (`1,048,576`), and fixed-size
+array/byte-array rules are implemented across all 12 runtimes. Collection
+decoders preflight the 4-byte `01 01 01 01` trailer before allocating or
+iterating. JavaScript and TypeScript return `bigint` for decoded `int` and
 `uint` regardless of magnitude; unsafe `number` arguments are rejected.
 Python, C# and Swift expose signed 64-bit Unix nanoseconds for exact
 timestamp round trips; their convenience date types have lower precision.

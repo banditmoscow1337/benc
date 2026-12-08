@@ -12,6 +12,34 @@ namespace Bstd
     public delegate void WriteElementDelegate<T>(ref Span<byte> buffer, T item);
     public delegate void SkipElementDelegate(ref ReadOnlySpan<byte> buffer);
     public delegate int GetSizeDelegate<T>(T item);
+    public delegate T ReadElementWithDepthDelegate<T>(ref ReadOnlySpan<byte> buffer, DecodeDepth depth);
+    public delegate void SkipElementWithDepthDelegate(ref ReadOnlySpan<byte> buffer, DecodeDepth depth);
+
+    /// <summary>
+    /// Per-operation recursion budget for nested composite decoders.
+    /// </summary>
+    public sealed class DecodeDepth
+    {
+        private readonly int _maxDepth;
+        private int _depth;
+
+        public DecodeDepth(int maxDepth = BstdSerializer.MaxDecodeDepth)
+        {
+            if (maxDepth <= 0) throw new ArgumentOutOfRangeException(nameof(maxDepth), "benc: decode depth must be positive");
+            _maxDepth = maxDepth;
+        }
+
+        internal void Enter()
+        {
+            if (_depth >= _maxDepth) throw new BstdDecodeLimitException();
+            _depth++;
+        }
+
+        internal void Leave()
+        {
+            if (_depth > 0) _depth--;
+        }
+    }
 
 
     /// <summary>
@@ -40,6 +68,11 @@ namespace Bstd
         public BstdOverflowException(string message = "Varint data is corrupted, overflows, or exceeds maximum length.") : base(message) { }
     }
 
+    public class BstdDecodeLimitException : BstdException
+    {
+        public BstdDecodeLimitException(string message = "Decode resource limit exceeded.") : base(message) { }
+    }
+
     /// <summary>
     /// Provides high-performance, allocation-minimized methods for serializing and deserializing data types
     /// into a binary format compatible with the Go 'bstd' package.
@@ -54,8 +87,9 @@ namespace Bstd
         // For 64-bit values, this is 10 bytes.
         private static int MaxVarintLen => IntPtr.Size == 4 ? 5 : 10;
         private static byte MaxLastVarintByte => IntPtr.Size == 4 ? (byte)15 : (byte)1;
-        private const int MaxDecodeBytes = 64 * 1024 * 1024;
-        private const int MaxDecodeElements = 1_048_576;
+        public const int MaxDecodeBytes = 64 * 1024 * 1024;
+        public const int MaxDecodeElements = 1_048_576;
+        public const int MaxDecodeDepth = 128;
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
         private static int CheckedLength(ref ReadOnlySpan<byte> buffer)
@@ -74,9 +108,15 @@ namespace Bstd
             var cursor = buffer;
             nuint raw = ReadVarint(ref cursor);
             if (raw > (nuint)MaxDecodeElements) throw new BstdOverflowException();
-            if (raw > (nuint)(cursor.Length / minBytes)) throw new BstdBufferTooSmallException();
+            if (cursor.Length < Terminator.Length) throw new BstdBufferTooSmallException();
+            if (raw > (nuint)((cursor.Length - Terminator.Length) / minBytes)) throw new BstdBufferTooSmallException();
             buffer = cursor;
             return (int)raw;
+        }
+
+        private static void RequireProgress(int beforeLen, int afterLen)
+        {
+            if (afterLen >= beforeLen) throw new BstdException("Check for a mistake in the unmarshal process.");
         }
 
         private static void CheckTerminator(ref ReadOnlySpan<byte> buffer)
@@ -345,7 +385,7 @@ namespace Bstd
             var cursor = buffer;
             var count = CheckedCount(ref cursor, 1);
             var items = new T[count];
-            for (int i = 0; i < count; i++) items[i] = readElement(ref cursor);
+            for (int i = 0; i < count; i++) { int before = cursor.Length; items[i] = readElement(ref cursor); RequireProgress(before, cursor.Length); }
             CheckTerminator(ref cursor);
             buffer = cursor;
             return items;
@@ -358,7 +398,7 @@ namespace Bstd
         {
             var cursor = buffer;
             var count = CheckedCount(ref cursor, 1);
-            for (int i = 0; i < count; i++) skipElement(ref cursor);
+            for (int i = 0; i < count; i++) { int before = cursor.Length; skipElement(ref cursor); RequireProgress(before, cursor.Length); }
             CheckTerminator(ref cursor);
             buffer = cursor;
         }
@@ -406,8 +446,12 @@ namespace Bstd
             var map = new Dictionary<TKey, TValue>(count);
             for (int i = 0; i < count; i++)
             {
+                int beforeKey = cursor.Length;
                 var key = readKey(ref cursor);
+                RequireProgress(beforeKey, cursor.Length);
+                int beforeVal = cursor.Length;
                 var value = readValue(ref cursor);
+                RequireProgress(beforeVal, cursor.Length);
                 if (map.ContainsKey(key)) throw new BstdException("Duplicate map key");
                 map.Add(key, value);
             }
@@ -425,8 +469,12 @@ namespace Bstd
             var count = CheckedCount(ref cursor, 2);
             for (int i = 0; i < count; i++)
             {
+                int beforeKey = cursor.Length;
                 skipKey(ref cursor);
+                RequireProgress(beforeKey, cursor.Length);
+                int beforeVal = cursor.Length;
                 skipValue(ref cursor);
+                RequireProgress(beforeVal, cursor.Length);
             }
             CheckTerminator(ref cursor);
             buffer = cursor;
@@ -476,8 +524,13 @@ namespace Bstd
         [return: MaybeNull]
         public static T ReadPointerClass<T>(ref ReadOnlySpan<byte> buffer, ReadElementDelegate<T> readFunc) where T : class
         {
-            if (!ReadBool(ref buffer)) return null;
-            return readFunc(ref buffer);
+            var cursor = buffer;
+            if (!ReadBool(ref cursor)) { buffer = cursor; return null; }
+            int before = cursor.Length;
+            var val = readFunc(ref cursor);
+            RequireProgress(before, cursor.Length);
+            buffer = cursor;
+            return val;
         }
 
         /// <summary>
@@ -485,7 +538,13 @@ namespace Bstd
         /// </summary>
         public static T? ReadPointerStruct<T>(ref ReadOnlySpan<byte> buffer, ReadElementDelegate<T> readFunc) where T : struct
         {
-            return ReadBool(ref buffer) ? readFunc(ref buffer) : (T?)null;
+            var cursor = buffer;
+            if (!ReadBool(ref cursor)) { buffer = cursor; return (T?)null; }
+            int before = cursor.Length;
+            var val = readFunc(ref cursor);
+            RequireProgress(before, cursor.Length);
+            buffer = cursor;
+            return val;
         }
 
         /// <summary>
@@ -493,7 +552,14 @@ namespace Bstd
         /// </summary>
         public static void SkipPointer(ref ReadOnlySpan<byte> buffer, SkipElementDelegate skipElement)
         {
-            if (ReadBool(ref buffer)) skipElement(ref buffer);
+            var cursor = buffer;
+            if (ReadBool(ref cursor))
+            {
+                int before = cursor.Length;
+                skipElement(ref cursor);
+                RequireProgress(before, cursor.Length);
+            }
+            buffer = cursor;
         }
 
         #endregion
@@ -573,6 +639,192 @@ namespace Bstd
             return value;
         }
         public static void SkipTime(ref ReadOnlySpan<byte> buffer) => SkipInt64(ref buffer);
+
+        #endregion
+
+        #region Fixed-Size Array ([N]T) & Byte Array ([N]byte)
+
+        public static int GetSizeFixedSizeArray<T>(ReadOnlySpan<T> items, GetSizeDelegate<T> sizeElement)
+        {
+            int size = 0;
+            foreach (var item in items) size += sizeElement(item);
+            return size;
+        }
+
+        public static void WriteFixedSizeArray<T>(ref Span<byte> buffer, ReadOnlySpan<T> items, WriteElementDelegate<T> writeElement)
+        {
+            foreach (var item in items) writeElement(ref buffer, item);
+        }
+
+        public static T[] ReadFixedSizeArray<T>(ref ReadOnlySpan<byte> buffer, int count, ReadElementDelegate<T> readElement)
+        {
+            if (count < 0 || count > MaxDecodeElements) throw new BstdDecodeLimitException();
+            if (count > buffer.Length) throw new BstdBufferTooSmallException();
+            var cursor = buffer;
+            var items = new T[count];
+            for (int i = 0; i < count; i++)
+            {
+                int before = cursor.Length;
+                items[i] = readElement(ref cursor);
+                RequireProgress(before, cursor.Length);
+            }
+            buffer = cursor;
+            return items;
+        }
+
+        public static void SkipFixedSizeArray(ref ReadOnlySpan<byte> buffer, int count, SkipElementDelegate skipElement)
+        {
+            if (count < 0 || count > MaxDecodeElements) throw new BstdDecodeLimitException();
+            if (count > buffer.Length) throw new BstdBufferTooSmallException();
+            var cursor = buffer;
+            for (int i = 0; i < count; i++)
+            {
+                int before = cursor.Length;
+                skipElement(ref cursor);
+                RequireProgress(before, cursor.Length);
+            }
+            buffer = cursor;
+        }
+
+        public static int GetSizeByteArray(int length) => length;
+
+        public static void WriteByteArray(ref Span<byte> buffer, ReadOnlySpan<byte> src)
+        {
+            if (src.Length > buffer.Length) throw new BstdBufferTooSmallException();
+            if (src.Length > 0)
+            {
+                src.CopyTo(buffer);
+                buffer = buffer.Slice(src.Length);
+            }
+        }
+
+        public static byte[] ReadByteArray(ref ReadOnlySpan<byte> buffer, int length)
+        {
+            if (length < 0 || length > MaxDecodeBytes) throw new BstdDecodeLimitException();
+            if (length > buffer.Length) throw new BstdBufferTooSmallException();
+            var result = buffer.Slice(0, length).ToArray();
+            buffer = buffer.Slice(length);
+            return result;
+        }
+
+        public static void SkipByteArray(ref ReadOnlySpan<byte> buffer, int length)
+        {
+            if (length < 0 || length > MaxDecodeBytes) throw new BstdDecodeLimitException();
+            if (length > buffer.Length) throw new BstdBufferTooSmallException();
+            buffer = buffer.Slice(length);
+        }
+
+        #endregion
+
+        #region Depth-Aware Composite Decoders
+
+        public static T[] ReadArrayWithDepth<T>(ref ReadOnlySpan<byte> buffer, DecodeDepth depth, ReadElementWithDepthDelegate<T> readElement)
+        {
+            if (depth == null) throw new BstdDecodeLimitException();
+            depth.Enter();
+            try
+            {
+                return ReadArray(ref buffer, (ref ReadOnlySpan<byte> b) => readElement(ref b, depth));
+            }
+            finally { depth.Leave(); }
+        }
+
+        public static void SkipArrayWithDepth(ref ReadOnlySpan<byte> buffer, DecodeDepth depth, SkipElementWithDepthDelegate skipElement)
+        {
+            if (depth == null) throw new BstdDecodeLimitException();
+            depth.Enter();
+            try
+            {
+                SkipArray(ref buffer, (ref ReadOnlySpan<byte> b) => skipElement(ref b, depth));
+            }
+            finally { depth.Leave(); }
+        }
+
+        public static Dictionary<TKey, TValue> ReadDictionaryWithDepth<TKey, TValue>(
+            ref ReadOnlySpan<byte> buffer, DecodeDepth depth,
+            ReadElementWithDepthDelegate<TKey> readKey, ReadElementWithDepthDelegate<TValue> readValue) where TKey : notnull
+        {
+            if (depth == null) throw new BstdDecodeLimitException();
+            depth.Enter();
+            try
+            {
+                return ReadDictionary(ref buffer,
+                    (ref ReadOnlySpan<byte> b) => readKey(ref b, depth),
+                    (ref ReadOnlySpan<byte> b) => readValue(ref b, depth));
+            }
+            finally { depth.Leave(); }
+        }
+
+        public static void SkipDictionaryWithDepth(
+            ref ReadOnlySpan<byte> buffer, DecodeDepth depth,
+            SkipElementWithDepthDelegate skipKey, SkipElementWithDepthDelegate skipValue)
+        {
+            if (depth == null) throw new BstdDecodeLimitException();
+            depth.Enter();
+            try
+            {
+                SkipDictionary(ref buffer,
+                    (ref ReadOnlySpan<byte> b) => skipKey(ref b, depth),
+                    (ref ReadOnlySpan<byte> b) => skipValue(ref b, depth));
+            }
+            finally { depth.Leave(); }
+        }
+
+        [return: MaybeNull]
+        public static T ReadPointerClassWithDepth<T>(ref ReadOnlySpan<byte> buffer, DecodeDepth depth, ReadElementWithDepthDelegate<T> readFunc) where T : class
+        {
+            if (depth == null) throw new BstdDecodeLimitException();
+            depth.Enter();
+            try
+            {
+                return ReadPointerClass(ref buffer, (ref ReadOnlySpan<byte> b) => readFunc(ref b, depth));
+            }
+            finally { depth.Leave(); }
+        }
+
+        public static T? ReadPointerStructWithDepth<T>(ref ReadOnlySpan<byte> buffer, DecodeDepth depth, ReadElementWithDepthDelegate<T> readFunc) where T : struct
+        {
+            if (depth == null) throw new BstdDecodeLimitException();
+            depth.Enter();
+            try
+            {
+                return ReadPointerStruct(ref buffer, (ref ReadOnlySpan<byte> b) => readFunc(ref b, depth));
+            }
+            finally { depth.Leave(); }
+        }
+
+        public static void SkipPointerWithDepth(ref ReadOnlySpan<byte> buffer, DecodeDepth depth, SkipElementWithDepthDelegate skipElement)
+        {
+            if (depth == null) throw new BstdDecodeLimitException();
+            depth.Enter();
+            try
+            {
+                SkipPointer(ref buffer, (ref ReadOnlySpan<byte> b) => skipElement(ref b, depth));
+            }
+            finally { depth.Leave(); }
+        }
+
+        public static T[] ReadFixedSizeArrayWithDepth<T>(ref ReadOnlySpan<byte> buffer, int count, DecodeDepth depth, ReadElementWithDepthDelegate<T> readElement)
+        {
+            if (depth == null) throw new BstdDecodeLimitException();
+            depth.Enter();
+            try
+            {
+                return ReadFixedSizeArray(ref buffer, count, (ref ReadOnlySpan<byte> b) => readElement(ref b, depth));
+            }
+            finally { depth.Leave(); }
+        }
+
+        public static void SkipFixedSizeArrayWithDepth(ref ReadOnlySpan<byte> buffer, int count, DecodeDepth depth, SkipElementWithDepthDelegate skipElement)
+        {
+            if (depth == null) throw new BstdDecodeLimitException();
+            depth.Enter();
+            try
+            {
+                SkipFixedSizeArray(ref buffer, count, (ref ReadOnlySpan<byte> b) => skipElement(ref b, depth));
+            }
+            finally { depth.Leave(); }
+        }
 
         #endregion
 

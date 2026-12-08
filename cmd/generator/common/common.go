@@ -1,3 +1,5 @@
+// Package common provides shared AST validation, field filtering, and adapter
+// helpers for benc's language parsers and generators.
 package common
 
 import (

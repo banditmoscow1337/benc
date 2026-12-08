@@ -814,3 +814,164 @@ func TestFinalCoverage(t *testing.T) {
 		}
 	})
 }
+
+func TestEmptyContainersZeroAlloc(t *testing.T) {
+	// Empty map via strongly-typed UnmarshalMapFn / UnmarshalMapValPtrFn (0 allocs)
+	emptyMapBuf := make([]byte, SizeMapFn(map[string]int(nil), SizeString, SizeInt))
+	MarshalMap(0, emptyMapBuf, map[string]int(nil), MarshalString, MarshalInt)
+	n, gotMap, err := UnmarshalMapFn(0, emptyMapBuf, UnmarshalString, UnmarshalInt)
+	if err != nil || n != len(emptyMapBuf) || gotMap != nil {
+		t.Fatalf("empty UnmarshalMapFn = (%d, %v, %v), want (%d, nil, nil)", n, gotMap, err, len(emptyMapBuf))
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = UnmarshalMapFn(0, emptyMapBuf, UnmarshalString, UnmarshalInt)
+	}); allocs != 0 {
+		t.Fatalf("empty UnmarshalMapFn allocs = %.1f, want 0", allocs)
+	}
+	intPtrFn := func(n int, b []byte, v *int) (int, error) {
+		var err error
+		n, *v, err = UnmarshalInt(n, b)
+		return n, err
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = UnmarshalMapValPtrFn(0, emptyMapBuf, UnmarshalString, intPtrFn)
+	}); allocs != 0 {
+		t.Fatalf("empty UnmarshalMapValPtrFn allocs = %.1f, want 0", allocs)
+	}
+
+	// Empty slice via strongly-typed UnmarshalSliceFn / UnmarshalSlicePtrFn (0 allocs)
+	emptySliceBuf := make([]byte, SizeSlice([]int(nil), SizeInt))
+	MarshalSlice(0, emptySliceBuf, []int(nil), MarshalInt)
+	n, gotSlice, err := UnmarshalSliceFn(0, emptySliceBuf, UnmarshalInt)
+	if err != nil || n != len(emptySliceBuf) || gotSlice != nil {
+		t.Fatalf("empty UnmarshalSliceFn = (%d, %v, %v), want (%d, nil, nil)", n, gotSlice, err, len(emptySliceBuf))
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = UnmarshalSliceFn(0, emptySliceBuf, UnmarshalInt)
+	}); allocs != 0 {
+		t.Fatalf("empty UnmarshalSliceFn allocs = %.1f, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = UnmarshalSlicePtrFn(0, emptySliceBuf, intPtrFn)
+	}); allocs != 0 {
+		t.Fatalf("empty UnmarshalSlicePtrFn allocs = %.1f, want 0", allocs)
+	}
+
+	// Nil pointer via strongly-typed UnmarshalPointerFn (0 allocs)
+	nilPtrBuf := make([]byte, SizePointer((*int)(nil), SizeInt))
+	MarshalPointer(0, nilPtrBuf, (*int)(nil), MarshalInt)
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = UnmarshalPointerFn(0, nilPtrBuf, UnmarshalInt)
+	}); allocs != 0 {
+		t.Fatalf("nil UnmarshalPointerFn allocs = %.1f, want 0", allocs)
+	}
+
+	// Empty bytes (copied & cropped)
+	emptyBytesBuf := make([]byte, SizeBytes(nil))
+	MarshalBytes(0, emptyBytesBuf, nil)
+	n, gotCopied, err := UnmarshalBytesCopied(0, emptyBytesBuf)
+	if err != nil || n != len(emptyBytesBuf) || gotCopied != nil {
+		t.Fatalf("empty UnmarshalBytesCopied = (%d, %v, %v), want (%d, nil, nil)", n, gotCopied, err, len(emptyBytesBuf))
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = UnmarshalBytesCopied(0, emptyBytesBuf)
+	}); allocs != 0 {
+		t.Fatalf("empty UnmarshalBytesCopied allocs = %.1f, want 0", allocs)
+	}
+	n, gotCropped, err := UnmarshalBytesCropped(0, emptyBytesBuf)
+	if err != nil || n != len(emptyBytesBuf) || gotCropped != nil {
+		t.Fatalf("empty UnmarshalBytesCropped = (%d, %v, %v), want (%d, nil, nil)", n, gotCropped, err, len(emptyBytesBuf))
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = UnmarshalBytesCropped(0, emptyBytesBuf)
+	}); allocs != 0 {
+		t.Fatalf("empty UnmarshalBytesCropped allocs = %.1f, want 0", allocs)
+	}
+
+	// Empty string
+	emptyStrBuf := make([]byte, SizeString(""))
+	MarshalString(0, emptyStrBuf, "")
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = UnmarshalString(0, emptyStrBuf)
+	}); allocs != 0 {
+		t.Fatalf("empty UnmarshalString allocs = %.1f, want 0", allocs)
+	}
+
+	// Bad terminator on empty map/slice must still fail with ErrInvalidTerminator.
+	badTerm := []byte{0, 1, 1, 1, 0}
+	if n, _, err := UnmarshalMap[string, int](0, badTerm, UnmarshalString, UnmarshalInt); n != 0 || !errors.Is(err, ErrInvalidTerminator) {
+		t.Fatalf("bad terminator empty map = (%d, %v), want (0, ErrInvalidTerminator)", n, err)
+	}
+	if n, _, err := UnmarshalSlice[int](0, badTerm, UnmarshalInt); n != 0 || !errors.Is(err, ErrInvalidTerminator) {
+		t.Fatalf("bad terminator empty slice = (%d, %v), want (0, ErrInvalidTerminator)", n, err)
+	}
+}
+
+func TestUnmarshalBytesCroppedThreeIndex(t *testing.T) {
+	a := []byte{1, 2, 3}
+	b := []byte{4, 5, 6}
+	buf := make([]byte, SizeBytes(a)+SizeBytes(b))
+	n := MarshalBytes(0, buf, a)
+	MarshalBytes(n, buf, b)
+
+	n, gotA, err := UnmarshalBytesCropped(0, buf)
+	if err != nil {
+		t.Fatalf("UnmarshalBytesCropped(a): %v", err)
+	}
+	if cap(gotA) != len(gotA) {
+		t.Fatalf("cap(gotA) = %d, want %d", cap(gotA), len(gotA))
+	}
+	// Appending to gotA must reallocate and must not overwrite b in buf.
+	_ = append(gotA, 99)
+
+	_, gotB, err := UnmarshalBytesCropped(n, buf)
+	if err != nil {
+		t.Fatalf("UnmarshalBytesCropped(b): %v", err)
+	}
+	if !reflect.DeepEqual(gotB, b) {
+		t.Fatalf("gotB = %v after append to gotA, want %v", gotB, b)
+	}
+}
+
+func TestUnmarshalMapPointerArgsMultiEntry(t *testing.T) {
+	type pair struct {
+		A int32
+		B int32
+	}
+	src := map[int16]pair{
+		1: {A: 10, B: 100},
+		2: {A: 20, B: 0},
+		3: {A: 0, B: 300},
+	}
+	sizePair := func(p pair) int { return SizeInt32(p.A) + SizeInt32(p.B) }
+	marshalPair := func(n int, b []byte, p pair) int {
+		n = MarshalInt32(n, b, p.A)
+		return MarshalInt32(n, b, p.B)
+	}
+	unmarshalInt16Ptr := func(n int, b []byte, v *int16) (int, error) {
+		var err error
+		n, *v, err = UnmarshalInt16(n, b)
+		return n, err
+	}
+	unmarshalPairPtr := func(n int, b []byte, v *pair) (int, error) {
+		var err error
+		if n, v.A, err = UnmarshalInt32(n, b); err != nil {
+			return 0, err
+		}
+		if n, v.B, err = UnmarshalInt32(n, b); err != nil {
+			return 0, err
+		}
+		return n, nil
+	}
+
+	buf := make([]byte, SizeMap(src, SizeInt16, sizePair))
+	MarshalMap(0, buf, src, MarshalInt16, marshalPair)
+
+	n, got, err := UnmarshalMap[int16, pair](0, buf, unmarshalInt16Ptr, unmarshalPairPtr)
+	if err != nil || n != len(buf) {
+		t.Fatalf("UnmarshalMap multi-entry = (%d, %v), want (%d, nil)", n, err, len(buf))
+	}
+	if !reflect.DeepEqual(got, src) {
+		t.Fatalf("got %v, want %v", got, src)
+	}
+}

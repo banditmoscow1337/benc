@@ -201,7 +201,23 @@ func verifyTarget(t *testing.T, root, dir, srcLang, dstLang, pkgName, wantWire s
 	case "ts":
 		requireTools(t, "npx")
 		copyFile(t, filepath.Join(root, "std", "javascript", "std.d.ts"), filepath.Join(dir, "std.d.ts"))
-		runCmd(t, dir, nil, "npx", "--yes", "--package", "typescript@5.9.3", "tsc", "--strict", "--noEmit", "--target", "es2020", "model_benc.d.ts")
+		writeFile(t, filepath.Join(dir, "consumer.ts"), `import { Root, Child, Labels } from './model_benc';
+import { DecodeDepth, Time } from './std';
+
+const child = new Child();
+child.ID = 1n;
+const labels = new Labels();
+labels.set('k', -5);
+const root = new Root();
+root.When = new Time(1n);
+root.NegWhen = new Time(-1n);
+const buf = new Uint8Array(root.size());
+const written: number = root.marshal(0, buf);
+const [uEnd, decoded] = root.unmarshal(0, buf);
+const [dEnd, decodedWithDepth] = root.unmarshalWithDepth(0, buf, new DecodeDepth(128));
+void child; void labels; void written; void uEnd; void decoded; void dEnd; void decodedWithDepth;
+`)
+		runCmd(t, dir, nil, "npx", "--yes", "--package", "typescript@5.9.3", "tsc", "--strict", "--noEmit", "--target", "es2020", "--module", "commonjs", "--moduleResolution", "node", "model_benc.d.ts", "consumer.ts")
 
 	case "py":
 		requireTools(t, "python3")
@@ -250,6 +266,7 @@ chrono = "0.4.42"
 		ktSrc := filepath.Join(ktDir, "src", "main", "kotlin")
 		copyFile(t, filepath.Join(root, "std", "kotlin", "src", "main", "kotlin", "Bstd.kt"), filepath.Join(ktSrc, "Bstd.kt"))
 		copyFile(t, filepath.Join(dir, "model_benc.kt"), filepath.Join(ktSrc, "model_benc.kt"))
+		copyFile(t, filepath.Join(dir, "model_benc_test.kt"), filepath.Join(ktSrc, "model_benc_test.kt"))
 		copyFile(t, filepath.Join(valuesDir, "value.kt"), filepath.Join(ktSrc, "value.kt"))
 		writeFile(t, filepath.Join(ktDir, "settings.gradle.kts"), `pluginManagement { repositories { gradlePluginPortal() } }
 rootProject.name = "generated-smoke"
@@ -261,12 +278,26 @@ rootProject.name = "generated-smoke"
 repositories { mavenCentral() }
 application { mainClass.set("ValueKt") }
 kotlin { jvmToolchain(21) }
+tasks.register<JavaExec>("runGeneratedTest") {
+    group = "verification"
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("Model_benc_testKt")
+}
 `)
-		out := runCmd(t, ktDir, gradleJavaEnv(), "gradle", "-p", ktDir, "run", "--no-daemon")
+		out := runCmd(t, ktDir, gradleJavaEnv(), "gradle", "-p", ktDir, "runGeneratedTest", "run", "--no-daemon")
 		assertWireMatch(t, dstLang, extractWireHex(t, out), wantWire)
 
 	case "cs":
 		requireTools(t, "dotnet")
+		csGenTestDir := filepath.Join(dir, "csharp_gentest")
+		copyFile(t, filepath.Join(root, "std", "c#", "benc", "benc.cs"), filepath.Join(csGenTestDir, "benc.cs"))
+		copyFile(t, filepath.Join(dir, "model_benc.cs"), filepath.Join(csGenTestDir, "model_benc.cs"))
+		copyFile(t, filepath.Join(dir, "model_benc_test.cs"), filepath.Join(csGenTestDir, "model_benc_test.cs"))
+		genTestCsproj := filepath.Join(csGenTestDir, "gentest.csproj")
+		writeFile(t, genTestCsproj, `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net9.0</TargetFramework><RollForward>Major</RollForward><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>
+`)
+		runCmd(t, csGenTestDir, []string{"DOTNET_ROLL_FORWARD=Major"}, "dotnet", "run", "--project", genTestCsproj)
+
 		csDir := filepath.Join(dir, "csharp")
 		copyFile(t, filepath.Join(root, "std", "c#", "benc", "benc.cs"), filepath.Join(csDir, "benc.cs"))
 		copyFile(t, filepath.Join(dir, "model_benc.cs"), filepath.Join(csDir, "model_benc.cs"))
@@ -281,15 +312,19 @@ kotlin { jvmToolchain(21) }
 		requireTools(t, "swift")
 		swiftDir := filepath.Join(dir, "swift")
 		copyFile(t, filepath.Join(root, "std", "swift", "Sources", "Bstd", "Bstd.swift"), filepath.Join(swiftDir, "Sources", "Bstd", "Bstd.swift"))
+		copyFile(t, filepath.Join(dir, "model_benc.swift"), filepath.Join(swiftDir, "Sources", "GeneratedTest", "model_benc.swift"))
+		copyFile(t, filepath.Join(dir, "model_benc_test.swift"), filepath.Join(swiftDir, "Sources", "GeneratedTest", "model_benc_test.swift"))
 		copyFile(t, filepath.Join(dir, "model_benc.swift"), filepath.Join(swiftDir, "Sources", "Smoke", "model_benc.swift"))
 		copyFile(t, filepath.Join(valuesDir, "value.swift"), filepath.Join(swiftDir, "Sources", "Smoke", "value.swift"))
 		writeFile(t, filepath.Join(swiftDir, "Package.swift"), `// swift-tools-version: 6.0
 import PackageDescription
 let package = Package(name: "GeneratedSmoke", targets: [
   .target(name: "Bstd"),
+  .executableTarget(name: "GeneratedTest", dependencies: ["Bstd"]),
   .executableTarget(name: "Smoke", dependencies: ["Bstd"])
 ])
 `)
+		runCmd(t, swiftDir, nil, "swift", "run", "--package-path", swiftDir, "GeneratedTest")
 		out := runCmd(t, swiftDir, nil, "swift", "run", "--package-path", swiftDir, "Smoke")
 		assertWireMatch(t, dstLang, extractWireHex(t, out), wantWire)
 
@@ -310,9 +345,12 @@ let package = Package(name: "GeneratedSmoke", targets: [
 		scalaSrc := filepath.Join(scalaDir, "src", "main", "scala")
 		copyFile(t, filepath.Join(root, "std", "scala", "src", "main", "scala", "dev", "benc", "benc.scala"), filepath.Join(scalaSrc, "benc.scala"))
 		copyFile(t, filepath.Join(dir, "model_benc.scala"), filepath.Join(scalaSrc, "model_benc.scala"))
+		copyFile(t, filepath.Join(dir, "model_benc_test.scala"), filepath.Join(scalaSrc, "model_benc_test.scala"))
 		copyFile(t, filepath.Join(valuesDir, "value.scala"), filepath.Join(scalaSrc, "value.scala"))
 		writeFile(t, filepath.Join(scalaDir, "build.sbt"), "scalaVersion := \"3.4.2\"\n")
-		out := runCmd(t, scalaDir, nil, "sbt", "--batch", "-Dsbt.server.autostart=false", "runMain BencValue")
+		runCmd(t, scalaDir, nil, "sbt", "--batch", "runMain BencGeneratedTest")
+		out := runCmd(t, scalaDir, nil, "sbt", "--batch", "runMain BencValue")
+		runCmd(t, scalaDir, nil, "sbt", "--batch", "shutdown")
 		assertWireMatch(t, dstLang, extractWireHex(t, out), wantWire)
 
 	default:

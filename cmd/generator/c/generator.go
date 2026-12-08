@@ -30,7 +30,9 @@ func (g *generator) register(e ast.Expr) {
 	case *ast.StarExpr:
 		g.register(t.X)
 	case *ast.ArrayType:
-		g.register(t.Elt)
+		if !isByte(t.Elt) {
+			g.register(t.Elt)
+		}
 	case *ast.MapType:
 		g.register(t.Key)
 		g.register(t.Value)
@@ -177,7 +179,11 @@ func (g *generator) callback(e ast.Expr) {
 		g.printf("return bstd_size_pointer(v->item,%s);", g.cb(t.X, "size"))
 	case *ast.ArrayType:
 		if t.Len != nil {
-			g.printf("size_t s=0; for(size_t i=0;i<%s;i++) s+=%s(&v->item[i]); return s;", g.ExprToString(t.Len), g.cb(t.Elt, "size"))
+			if isByte(t.Elt) {
+				g.printf("(void)v; return bstd_size_byte_array(%s);", g.ExprToString(t.Len))
+			} else {
+				g.printf("return bstd_size_array(v->item,%s,sizeof(*v->item),%s);", g.ExprToString(t.Len), g.cb(t.Elt, "size"))
+			}
 		} else if isByte(t.Elt) {
 			g.printf("return bstd_size_bytes(v->item,v->item_count);")
 		} else {
@@ -203,7 +209,11 @@ func (g *generator) callback(e ast.Expr) {
 		g.printf("return bstd_marshal_pointer(buf,len,off,v->item,%s);", g.cb(t.X, "marshal"))
 	case *ast.ArrayType:
 		if t.Len != nil {
-			g.printf("for(size_t i=0;i<%s;i++){ bstd_status s=%s(buf,len,off,&v->item[i]); if(s!=BSTD_OK)return s; } return BSTD_OK;", g.ExprToString(t.Len), g.cb(t.Elt, "marshal"))
+			if isByte(t.Elt) {
+				g.printf("return bstd_marshal_byte_array(buf,len,off,v->item,%s);", g.ExprToString(t.Len))
+			} else {
+				g.printf("return bstd_marshal_array(buf,len,off,v->item,%s,sizeof(*v->item),%s);", g.ExprToString(t.Len), g.cb(t.Elt, "marshal"))
+			}
 		} else if isByte(t.Elt) {
 			g.printf("return bstd_marshal_bytes(buf,len,off,v->item,v->item_count);")
 		} else {
@@ -219,7 +229,7 @@ func (g *generator) callback(e ast.Expr) {
 		if _, ok := g.TypeSpecs[t.Name]; ok {
 			g.printf("return %s_unmarshal(buf,len,off,v);", t.Name)
 		} else if t.Name == "string" {
-			g.printf("uint8_t* data=NULL; size_t count=0; bstd_status s=bstd_unmarshal_bytes_alloc(buf,len,off,&data,&count); if(s==BSTD_OK){v->data=(char*)data;v->data_len=count;} return s;")
+			g.printf("size_t init_off=*off; bstd_string_view view={0}; bstd_status s=bstd_unmarshal_string_view(buf,len,off,&view); if(s!=BSTD_OK) return s; if(view.len==0){v->data=NULL;v->data_len=0;return BSTD_OK;} char* copy=(char*)malloc(view.len); if(!copy){*off=init_off;return BSTD_ERR_MALLOC_FAILED;} memcpy(copy,view.data,view.len); v->data=copy; v->data_len=view.len; return BSTD_OK;")
 		} else {
 			g.printf("return bstd_unmarshal_%s(buf,len,off,v);", cBstdName(t.Name))
 		}
@@ -229,7 +239,11 @@ func (g *generator) callback(e ast.Expr) {
 		g.printf("return bstd_unmarshal_pointer_alloc_ex(buf,len,off,(void**)&v->item,sizeof(*v->item),%s,%s);", g.cb(t.X, "unmarshal"), g.cb(t.X, "free"))
 	case *ast.ArrayType:
 		if t.Len != nil {
-			g.printf("for(size_t i=0;i<%s;i++){ bstd_status s=%s(buf,len,off,&v->item[i]); if(s!=BSTD_OK)return s; } return BSTD_OK;", g.ExprToString(t.Len), g.cb(t.Elt, "unmarshal"))
+			if isByte(t.Elt) {
+				g.printf("return bstd_unmarshal_byte_array(buf,len,off,v->item,%s);", g.ExprToString(t.Len))
+			} else {
+				g.printf("return bstd_unmarshal_array_ex(buf,len,off,v->item,%s,sizeof(*v->item),%s,%s);", g.ExprToString(t.Len), g.cb(t.Elt, "unmarshal"), g.cb(t.Elt, "free"))
+			}
 		} else if isByte(t.Elt) {
 			g.printf("return bstd_unmarshal_bytes_alloc(buf,len,off,&v->item,&v->item_count);")
 		} else {
@@ -255,7 +269,11 @@ func (g *generator) callback(e ast.Expr) {
 		g.printf("bstd_free_pointer(v->item,%s); v->item=NULL;", g.cb(t.X, "free"))
 	case *ast.ArrayType:
 		if t.Len != nil {
-			g.printf("for(size_t i=0;i<%s;i++) %s(&v->item[i]);", g.ExprToString(t.Len), g.cb(t.Elt, "free"))
+			if isByte(t.Elt) {
+				g.printf("(void)v;")
+			} else {
+				g.printf("for(size_t i=0;i<%s;i++) %s(&v->item[i]);", g.ExprToString(t.Len), g.cb(t.Elt, "free"))
+			}
 		} else {
 			g.printf("bstd_free_slice(v->item,v->item_count,sizeof(*v->item),%s); v->item=NULL;v->item_count=0;", g.cb(t.Elt, "free"))
 		}
@@ -282,10 +300,10 @@ func (g *generator) methods(ts *ast.TypeSpec) {
 		}
 	}
 	g.printf("return BSTD_OK; }\n")
-	g.printf("bstd_status %s_unmarshal(const uint8_t* buf,size_t len,size_t* off,%s* v) { %s tmp={0};\n", name, name, name)
+	g.printf("bstd_status %s_unmarshal(const uint8_t* buf,size_t len,size_t* off,%s* v) { if(!off||!v) return BSTD_ERR_INVALID_ARGUMENT; size_t init_off=*off; %s tmp={0};\n", name, name, name)
 	for _, f := range fields {
 		for _, n := range f.Names {
-			g.printf("{bstd_status s=%s(buf,len,off,&tmp.%s);if(s!=BSTD_OK){%s_free(&tmp);return s;}}\n", g.cb(f.Type, "unmarshal"), n.Name, name)
+			g.printf("{bstd_status s=%s(buf,len,off,&tmp.%s);if(s!=BSTD_OK){%s_free(&tmp);*off=init_off;return s;}}\n", g.cb(f.Type, "unmarshal"), n.Name, name)
 		}
 	}
 	g.printf("*v=tmp;return BSTD_OK; }\n")

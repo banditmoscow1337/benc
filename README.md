@@ -4,7 +4,7 @@
 
 This project is a fork of [deneonet/benc](https://github.com/deneonet/benc). Its generator parses language declarations into **Go AST** (`go/ast`) and generates source for a requested target from that AST. There is no separate schema or IDL.
 
-The CLI has parsers and generators for Go, C, C++, JavaScript, TypeScript, Python, Rust, Java, Kotlin, C#, Swift and Scala. Root `go test ./...` verifies Go AST parity and deterministic generation across all 12 source languages, while the unified [`conformance/`](conformance/README.md) Go module runs all runtime unit tests, C/C++ sanitizers, package smoke tests, release metadata checks, and the full 12×12 source → target wire matrix. See the [supported AST subset](spec/ast-mapping.md), [wire v1](spec/wire-v1.md), [compatibility and release gates](spec/compatibility.md), and [migration guide](MIGRATION.md).
+The CLI has parsers and generators for Go, C, C++, JavaScript, TypeScript, Python, Rust, Java, Kotlin, C#, Swift and Scala. Root `go test ./...` verifies Go runtime behavior, Go AST parity, and deterministic generation across all 12 source languages, while the unified [`conformance/`](conformance/README.md) Go module runs all runtime unit tests, C/C++ sanitizers, package smoke tests, release metadata checks, cross-language decode (`TestCrossDecode`), generated hardening (`TestGeneratedHardening`), allocation/benchmark budgets (`TestAllocBudgets`), and the full 12×12 source → target wire matrix. See the [supported AST subset](spec/ast-mapping.md), [wire v1](spec/wire-v1.md), [compatibility and release gates](spec/compatibility.md), and [migration guide](MIGRATION.md).
 
 ## Getting Started
 
@@ -44,7 +44,7 @@ benc -lang=go,js,ts,py,java,c ./models/types.go
 ```
 
 ### 4. Integration
-Import the generated code and the Benc runtime (`std`) for your target. The output is named `<source>_benc.*` with companion `<source>_benc_test.*` files. TypeScript produces executable JavaScript and a `.d.ts` declaration. Install the JS/TS runtime from `std/javascript` (one npm package), or the Python runtime with `python -m pip install ./std/python`. Generated JS currently loads a colocated `std.js` from that installed package. The other install/build commands are in the [compatibility table](spec/compatibility.md). The supported declaration subset and inline Go type annotations are described in [the AST mapping guide](spec/ast-mapping.md).
+Import the generated code and the Benc runtime (`std`) for your target. For Go, the runtime module is `github.com/banditmoscow1337/benc/v2/std/golang`, and generated types directly expose `Size`, `Marshal`, single-pass `AppendMarshal`, and `Unmarshal` / `UnmarshalZeroCopy` / `UnmarshalReuse` / `UnmarshalZeroCopyReuse` (each with a `*WithDepth` variant). The output is named `<source>_benc.*` with companion `<source>_benc_test.*` files. TypeScript produces executable JavaScript and a `.d.ts` declaration. Install the JS/TS runtime from `std/javascript` (one npm package), or the Python runtime with `python -m pip install ./std/python`. Generated JS currently loads a colocated `std.js` from that installed package. The other install/build commands are in the [compatibility table](spec/compatibility.md). The supported declaration subset and inline Go type annotations are described in [the AST mapping guide](spec/ast-mapping.md).
 
 Run the [executable examples](examples/README.md) to generate and execute a consumer in a clean directory.
 

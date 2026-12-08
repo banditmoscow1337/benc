@@ -24,8 +24,42 @@ public final class Bstd {
     private static final byte[] SLICE_MAP_TERMINATOR = {1, 1, 1, 1};
     private static final int TERMINATOR_SIZE = 4;
     private static final int MAX_VARINT_LEN_64 = 10;
-    private static final int MAX_DECODE_BYTES = 64 * 1024 * 1024;
-    private static final int MAX_DECODE_ELEMENTS = 1_048_576;
+    public static final int MAX_DECODE_BYTES = 64 * 1024 * 1024;
+    public static final int MAX_DECODE_ELEMENTS = 1_048_576;
+    public static final int MAX_DECODE_DEPTH = 128;
+
+    public static final class DecodeDepth {
+        private final int maxDepth;
+        private int depth;
+
+        public DecodeDepth(int maxDepth) {
+            if (maxDepth <= 0) throw new IllegalArgumentException("benc: decode depth must be positive");
+            this.maxDepth = maxDepth;
+        }
+
+        public DecodeDepth() {
+            this(MAX_DECODE_DEPTH);
+        }
+
+        void enter() throws BencException {
+            if (depth >= maxDepth) throw new BencException("decode resource limit exceeded");
+            depth++;
+        }
+
+        void leave() {
+            if (depth > 0) depth--;
+        }
+    }
+
+    @FunctionalInterface
+    public interface DepthSkipFunc {
+        int skip(int offset, byte[] buffer, DecodeDepth depth) throws BencException;
+    }
+
+    @FunctionalInterface
+    public interface DepthUnmarshalFunc<T> {
+        UnmarshalResult<T> unmarshal(int offset, byte[] buffer, DecodeDepth depth) throws BencException;
+    }
 
     private static void requireBytes(int offset, byte[] buffer, int length) throws BencBufferTooSmallException {
         if (offset < 0 || offset > buffer.length || length < 0 || length > buffer.length - offset)
@@ -41,9 +75,15 @@ public final class Bstd {
 
     private static int count(long unsigned, int offset, byte[] buffer, int minimum) throws BencException {
         if (Long.compareUnsigned(unsigned, MAX_DECODE_ELEMENTS) > 0) throw new BencOverflowException();
-        requireBytes(offset, buffer, 0);
-        if (unsigned > (buffer.length - offset) / minimum) throw new BencBufferTooSmallException();
+        requireBytes(offset, buffer, TERMINATOR_SIZE);
+        if (unsigned > (buffer.length - offset - TERMINATOR_SIZE) / minimum) throw new BencBufferTooSmallException();
         return (int) unsigned;
+    }
+
+    private static void requireProgress(int before, int after, byte[] buffer) throws BencException {
+        if (after <= before || after > buffer.length) {
+            throw new BencException("check for a mistake in the unmarshal process");
+        }
     }
 
     private static int terminator(int offset, byte[] buffer) throws BencException {
@@ -155,7 +195,9 @@ public final class Bstd {
         int currentOffset = countResult.newOffset();
 
         for (long i = 0; i < elementCount; i++) {
+            int before = currentOffset;
             currentOffset = skipElement.skip(currentOffset, buffer);
+            requireProgress(before, currentOffset, buffer);
         }
 
         return terminator(currentOffset, buffer);
@@ -189,7 +231,9 @@ public final class Bstd {
 
         List<T> list = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
+            int before = currentOffset;
             UnmarshalResult<T> itemResult = unmarshaler.unmarshal(currentOffset, buffer);
+            requireProgress(before, itemResult.newOffset(), buffer);
             list.add(itemResult.value());
             currentOffset = itemResult.newOffset();
         }
@@ -208,8 +252,12 @@ public final class Bstd {
         int currentOffset = countResult.newOffset();
 
         for (long i = 0; i < pairCount; i++) {
+            int before = currentOffset;
             currentOffset = skipKey.skip(currentOffset, buffer);
+            requireProgress(before, currentOffset, buffer);
+            before = currentOffset;
             currentOffset = skipValue.skip(currentOffset, buffer);
+            requireProgress(before, currentOffset, buffer);
         }
 
         return terminator(currentOffset, buffer);
@@ -241,10 +289,14 @@ public final class Bstd {
 
         Map<K, V> map = new HashMap<>(count);
         for (int i = 0; i < count; i++) {
+            int beforeKey = currentOffset;
             UnmarshalResult<K> keyResult = keyUnmarshaler.unmarshal(currentOffset, buffer);
+            requireProgress(beforeKey, keyResult.newOffset(), buffer);
             currentOffset = keyResult.newOffset();
             
+            int beforeVal = currentOffset;
             UnmarshalResult<V> valueResult = valueUnmarshaler.unmarshal(currentOffset, buffer);
+            requireProgress(beforeVal, valueResult.newOffset(), buffer);
             currentOffset = valueResult.newOffset();
             
             if (map.containsKey(keyResult.value())) throw new BencException("duplicate map key");
@@ -558,7 +610,10 @@ public final class Bstd {
     public static int skipPointer(int offset, byte[] buffer, SkipFunc skipElement) throws BencException {
         UnmarshalResult<Boolean> hasValueResult = unmarshalBool(offset, buffer);
         if (hasValueResult.value()) {
-            return skipElement.skip(hasValueResult.newOffset(), buffer);
+            int before = hasValueResult.newOffset();
+            int after = skipElement.skip(before, buffer);
+            requireProgress(before, after, buffer);
+            return after;
         }
         return hasValueResult.newOffset();
     }
@@ -583,6 +638,178 @@ public final class Bstd {
         if (!hasValueResult.value()) {
             return new UnmarshalResult<>(hasValueResult.newOffset(), null);
         }
-        return unmarshaler.unmarshal(hasValueResult.newOffset(), buffer);
+        int before = hasValueResult.newOffset();
+        UnmarshalResult<T> res = unmarshaler.unmarshal(before, buffer);
+        requireProgress(before, res.newOffset(), buffer);
+        return res;
+    }
+
+    // =================================================================================
+    // Varint Skip Aliases
+    // =================================================================================
+
+    public static int skipUint(int offset, byte[] buffer) throws BencException {
+        return skipVarint(offset, buffer);
+    }
+
+    public static int skipInt(int offset, byte[] buffer) throws BencException {
+        return skipVarint(offset, buffer);
+    }
+
+    // =================================================================================
+    // Fixed-Size Array ([N]T) & Byte Array ([N]byte) Functions
+    // =================================================================================
+
+    public static <T> int sizeArray(List<T> list, Function<T, Integer> sizer) {
+        int size = 0;
+        for (T item : list) size += sizer.apply(item);
+        return size;
+    }
+
+    public static <T> int marshalArray(int offset, byte[] buffer, List<T> list, MarshalFunc<T> marshaler) {
+        int currentOffset = offset;
+        for (T item : list) currentOffset = marshaler.marshal(currentOffset, buffer, item);
+        return currentOffset;
+    }
+
+    public static <T> UnmarshalResult<List<T>> unmarshalArray(int offset, byte[] buffer, int count, UnmarshalFunc<T> unmarshaler) throws BencException {
+        if (count < 0 || count > MAX_DECODE_ELEMENTS) throw new BencOverflowException();
+        requireBytes(offset, buffer, 0);
+        if (count > buffer.length - offset) throw new BencBufferTooSmallException();
+        int currentOffset = offset;
+        List<T> list = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            int before = currentOffset;
+            UnmarshalResult<T> res = unmarshaler.unmarshal(currentOffset, buffer);
+            requireProgress(before, res.newOffset(), buffer);
+            list.add(res.value());
+            currentOffset = res.newOffset();
+        }
+        return new UnmarshalResult<>(currentOffset, list);
+    }
+
+    public static int skipArray(int offset, byte[] buffer, int count, SkipFunc skipElement) throws BencException {
+        if (count < 0 || count > MAX_DECODE_ELEMENTS) throw new BencOverflowException();
+        requireBytes(offset, buffer, 0);
+        if (count > buffer.length - offset) throw new BencBufferTooSmallException();
+        int currentOffset = offset;
+        for (int i = 0; i < count; i++) {
+            int before = currentOffset;
+            currentOffset = skipElement.skip(currentOffset, buffer);
+            requireProgress(before, currentOffset, buffer);
+        }
+        return currentOffset;
+    }
+
+    public static int sizeByteArray(int len) {
+        return len;
+    }
+
+    public static int marshalByteArray(int offset, byte[] buffer, byte[] src) {
+        if (offset < 0 || offset > buffer.length || src.length > buffer.length - offset) {
+            throw new IndexOutOfBoundsException("buffer too small for byte array");
+        }
+        System.arraycopy(src, 0, buffer, offset, src.length);
+        return offset + src.length;
+    }
+
+    public static UnmarshalResult<byte[]> unmarshalByteArray(int offset, byte[] buffer, int len) throws BencException {
+        if (len < 0 || len > MAX_DECODE_BYTES) throw new BencOverflowException();
+        requireBytes(offset, buffer, len);
+        return new UnmarshalResult<>(offset + len, Arrays.copyOfRange(buffer, offset, offset + len));
+    }
+
+    public static int skipByteArray(int offset, byte[] buffer, int len) throws BencException {
+        if (len < 0 || len > MAX_DECODE_BYTES) throw new BencOverflowException();
+        requireBytes(offset, buffer, len);
+        return offset + len;
+    }
+
+    // =================================================================================
+    // Depth-Aware Composite Decoders
+    // =================================================================================
+
+    public static int skipSliceWithDepth(int offset, byte[] buffer, DecodeDepth depth, DepthSkipFunc skipElement) throws BencException {
+        if (depth == null) throw new BencException("decode resource limit exceeded");
+        depth.enter();
+        try {
+            return skipSlice(offset, buffer, (off, buf) -> skipElement.skip(off, buf, depth));
+        } finally {
+            depth.leave();
+        }
+    }
+
+    public static <T> UnmarshalResult<List<T>> unmarshalSliceWithDepth(int offset, byte[] buffer, DecodeDepth depth, DepthUnmarshalFunc<T> unmarshaler) throws BencException {
+        if (depth == null) throw new BencException("decode resource limit exceeded");
+        depth.enter();
+        try {
+            return unmarshalSlice(offset, buffer, (off, buf) -> unmarshaler.unmarshal(off, buf, depth));
+        } finally {
+            depth.leave();
+        }
+    }
+
+    public static int skipMapWithDepth(int offset, byte[] buffer, DecodeDepth depth, DepthSkipFunc skipKey, DepthSkipFunc skipValue) throws BencException {
+        if (depth == null) throw new BencException("decode resource limit exceeded");
+        depth.enter();
+        try {
+            return skipMap(offset, buffer,
+                (off, buf) -> skipKey.skip(off, buf, depth),
+                (off, buf) -> skipValue.skip(off, buf, depth));
+        } finally {
+            depth.leave();
+        }
+    }
+
+    public static <K, V> UnmarshalResult<Map<K, V>> unmarshalMapWithDepth(int offset, byte[] buffer, DecodeDepth depth, DepthUnmarshalFunc<K> keyUnmarshaler, DepthUnmarshalFunc<V> valueUnmarshaler) throws BencException {
+        if (depth == null) throw new BencException("decode resource limit exceeded");
+        depth.enter();
+        try {
+            return unmarshalMap(offset, buffer,
+                (off, buf) -> keyUnmarshaler.unmarshal(off, buf, depth),
+                (off, buf) -> valueUnmarshaler.unmarshal(off, buf, depth));
+        } finally {
+            depth.leave();
+        }
+    }
+
+    public static int skipPointerWithDepth(int offset, byte[] buffer, DecodeDepth depth, DepthSkipFunc skipElement) throws BencException {
+        if (depth == null) throw new BencException("decode resource limit exceeded");
+        depth.enter();
+        try {
+            return skipPointer(offset, buffer, (off, buf) -> skipElement.skip(off, buf, depth));
+        } finally {
+            depth.leave();
+        }
+    }
+
+    public static <T> UnmarshalResult<T> unmarshalPointerWithDepth(int offset, byte[] buffer, DecodeDepth depth, DepthUnmarshalFunc<T> unmarshaler) throws BencException {
+        if (depth == null) throw new BencException("decode resource limit exceeded");
+        depth.enter();
+        try {
+            return unmarshalPointer(offset, buffer, (off, buf) -> unmarshaler.unmarshal(off, buf, depth));
+        } finally {
+            depth.leave();
+        }
+    }
+
+    public static int skipArrayWithDepth(int offset, byte[] buffer, int count, DecodeDepth depth, DepthSkipFunc skipElement) throws BencException {
+        if (depth == null) throw new BencException("decode resource limit exceeded");
+        depth.enter();
+        try {
+            return skipArray(offset, buffer, count, (off, buf) -> skipElement.skip(off, buf, depth));
+        } finally {
+            depth.leave();
+        }
+    }
+
+    public static <T> UnmarshalResult<List<T>> unmarshalArrayWithDepth(int offset, byte[] buffer, int count, DecodeDepth depth, DepthUnmarshalFunc<T> unmarshaler) throws BencException {
+        if (depth == null) throw new BencException("decode resource limit exceeded");
+        depth.enter();
+        try {
+            return unmarshalArray(offset, buffer, count, (off, buf) -> unmarshaler.unmarshal(off, buf, depth));
+        } finally {
+            depth.leave();
+        }
     }
 }

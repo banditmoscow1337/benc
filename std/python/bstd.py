@@ -16,9 +16,43 @@ class BencError(Enum):
     OVERFLOW = "varint overflowed a N-bit unsigned integer"
     BUF_TOO_SMALL = "buffer was too small"
     INVALID_DATA = "invalid wire data"
+    DECODE_LIMIT = "decode resource limit exceeded"
 
 MAX_BYTES = 64 * 1024 * 1024
 MAX_ELEMENTS = 1_048_576
+MAX_DECODE_BYTES = MAX_BYTES
+MAX_DECODE_ELEMENTS = MAX_ELEMENTS
+MAX_DECODE_DEPTH = 128
+
+
+class DecodeDepth:
+    """Per-operation recursion budget for nested composite decoders."""
+
+    def __init__(self, max_depth: int = MAX_DECODE_DEPTH) -> None:
+        if not isinstance(max_depth, int) or max_depth <= 0:
+            raise ValueError("benc: decode depth must be positive")
+        self._max_depth = max_depth
+        self._depth = 0
+
+    def enter(self) -> None:
+        if self._depth >= self._max_depth:
+            raise BencException(BencError.DECODE_LIMIT)
+        self._depth += 1
+
+    def leave(self) -> None:
+        if self._depth > 0:
+            self._depth -= 1
+
+    def __enter__(self) -> "DecodeDepth":
+        self.enter()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.leave()
+
+
+def new_decode_depth(max_depth: int = MAX_DECODE_DEPTH) -> DecodeDepth:
+    return DecodeDepth(max_depth)
 
 def _bounds(n: int, b: bytes, length: int = 0) -> None:
     if n < 0 or length < 0 or n > len(b) or length > len(b) - n:
@@ -27,10 +61,15 @@ def _bounds(n: int, b: bytes, length: int = 0) -> None:
 def _count(n: int, b: bytes, value: int, minimum: int = 1) -> int:
     if value > MAX_ELEMENTS:
         raise BencException(BencError.OVERFLOW)
-    _bounds(n, b)
-    if value > (len(b) - n) // minimum:
+    _bounds(n, b, 4)
+    if value > (len(b) - n - 4) // minimum:
         raise BencException(BencError.BUF_TOO_SMALL)
     return value
+
+
+def _valid_progress(before: int, after: int, b: bytes) -> None:
+    if after <= before or after > len(b):
+        raise BencException(BencError.INVALID_DATA)
 
 def _terminator(n: int, b: bytes) -> int:
     _bounds(n, b, 4)
@@ -128,7 +167,9 @@ def unmarshal_slice(n: int, b: bytes, unmarshaler: UnmarshalFunc[T]) -> Tuple[in
     size = _count(n, b, size)
     result: List[T] = []
     for _ in range(size):
+        before = n
         n, item = unmarshaler(n, b)
+        _valid_progress(before, n, b)
         result.append(item)
     
     return _terminator(n, b), result
@@ -137,7 +178,9 @@ def skip_slice(n: int, b: bytes, element_skipper: SkipFunc) -> int:
     """Skip a marshalled slice by skipping each element individually."""
     n, element_count = unmarshal_uint(n, b)
     for _ in range(_count(n, b, element_count)):
+        before = n
         n = element_skipper(n, b)
+        _valid_progress(before, n, b)
     
     return _terminator(n, b)
 
@@ -172,8 +215,12 @@ def unmarshal_map(n: int, b: bytes,
     size = _count(n, b, size, 2)
     result = {}
     for _ in range(size):
+        before = n
         n, key = k_unmarshaler(n, b)
+        _valid_progress(before, n, b)
+        before = n
         n, value = v_unmarshaler(n, b)
+        _valid_progress(before, n, b)
         if key in result: raise BencException(BencError.INVALID_DATA)
         result[key] = value
     
@@ -183,8 +230,12 @@ def skip_map(n: int, b: bytes, key_skipper: SkipFunc, value_skipper: SkipFunc) -
     """Skip a marshalled map by skipping each key and value."""
     n, pair_count = unmarshal_uint(n, b)
     for _ in range(_count(n, b, pair_count, 2)):
+        before = n
         n = key_skipper(n, b)
+        _valid_progress(before, n, b)
+        before = n
         n = value_skipper(n, b)
+        _valid_progress(before, n, b)
         
     return _terminator(n, b)
 
@@ -425,7 +476,7 @@ def skip_bool(n: int, b: bytes) -> int:
     return unmarshal_bool(n, b)[0]
 def size_bool(_: Any = None) -> int: return 1
 def marshal_bool(n: int, b: bytearray, v: bool) -> int:
-    if len(b) - n < 1: raise BencException(BencError.BUF_TOO_SMALL)
+    _bounds(n, b, 1)
     b[n] = 1 if v else 0
     return n + 1
 def unmarshal_bool(n: int, b: bytes) -> Tuple[int, bool]:
@@ -471,7 +522,9 @@ def skip_optional(n: int, b: bytes, element_skipper: SkipFunc) -> int:
     """Skips a boolean flag and, if true, the element that follows."""
     n, has_value = unmarshal_bool(n, b)
     if has_value:
-        return element_skipper(n, b)
+        after = element_skipper(n, b)
+        _valid_progress(n, after, b)
+        return after
     return n
 
 def size_optional(value: Optional[T], sizer: SizeFunc[T]) -> int:
@@ -489,6 +542,150 @@ def unmarshal_optional(n: int, b: bytes, unmarshaler: UnmarshalFunc[T]) -> Tuple
     """Unmarshals a boolean flag and, if true, unmarshals and returns the value."""
     n, has_value = unmarshal_bool(n, b)
     if has_value:
-        return unmarshaler(n, b)
+        after, value = unmarshaler(n, b)
+        _valid_progress(n, after, b)
+        return after, value
     return n, None
 
+# --- Varint Skip Aliases ---
+
+skip_uint = skip_varint
+skip_int = skip_varint
+
+
+# --- Fixed-size Array ([N]T) & Byte Array ([N]byte) ---
+
+def size_array(values: List[T], sizer: SizeFunc[T]) -> int:
+    return sum(sizer(item) for item in values)
+
+
+def marshal_array(n: int, b: bytearray, values: List[T], marshaler: MarshalFunc[T]) -> int:
+    _bounds(n, b)
+    for item in values:
+        n = marshaler(n, b, item)
+    return n
+
+
+def unmarshal_array(n: int, b: bytes, length: int, unmarshaler: UnmarshalFunc[T]) -> Tuple[int, List[T]]:
+    if length < 0 or length > MAX_ELEMENTS:
+        raise BencException(BencError.OVERFLOW)
+    _bounds(n, b)
+    if length > len(b) - n:
+        raise BencException(BencError.BUF_TOO_SMALL)
+    result: List[T] = []
+    for _ in range(length):
+        before = n
+        n, item = unmarshaler(n, b)
+        _valid_progress(before, n, b)
+        result.append(item)
+    return n, result
+
+
+def skip_array(n: int, b: bytes, length: int, element_skipper: SkipFunc) -> int:
+    if length < 0 or length > MAX_ELEMENTS:
+        raise BencException(BencError.OVERFLOW)
+    _bounds(n, b)
+    if length > len(b) - n:
+        raise BencException(BencError.BUF_TOO_SMALL)
+    for _ in range(length):
+        before = n
+        n = element_skipper(n, b)
+        _valid_progress(before, n, b)
+    return n
+
+
+def size_byte_array(length: int) -> int:
+    return length
+
+
+def marshal_byte_array(n: int, b: bytearray, src: bytes) -> int:
+    _bounds(n, b, len(src))
+    b[n:n+len(src)] = src
+    return n + len(src)
+
+
+def unmarshal_byte_array(n: int, b: bytes, length: int) -> Tuple[int, bytes]:
+    if length < 0 or length > MAX_BYTES:
+        raise BencException(BencError.OVERFLOW)
+    _bounds(n, b, length)
+    return n + length, bytes(b[n:n+length])
+
+
+def skip_byte_array(n: int, b: bytes, length: int) -> int:
+    if length < 0 or length > MAX_BYTES:
+        raise BencException(BencError.OVERFLOW)
+    _bounds(n, b, length)
+    return n + length
+
+
+# --- Depth-Aware Composite Decoders ---
+
+DepthSkipFunc = Callable[[int, bytes, DecodeDepth], int]
+DepthUnmarshalFunc = Callable[[int, bytes, DecodeDepth], Tuple[int, T]]
+
+
+def skip_slice_with_depth(n: int, b: bytes, depth: DecodeDepth, element_skipper: DepthSkipFunc) -> int:
+    if not isinstance(depth, DecodeDepth):
+        raise BencException(BencError.DECODE_LIMIT)
+    with depth:
+        return skip_slice(n, b, lambda off, buf: element_skipper(off, buf, depth))
+
+
+def unmarshal_slice_with_depth(n: int, b: bytes, depth: DecodeDepth, unmarshaler: DepthUnmarshalFunc[T]) -> Tuple[int, List[T]]:
+    if not isinstance(depth, DecodeDepth):
+        raise BencException(BencError.DECODE_LIMIT)
+    with depth:
+        return unmarshal_slice(n, b, lambda off, buf: unmarshaler(off, buf, depth))
+
+
+def skip_map_with_depth(n: int, b: bytes, depth: DecodeDepth, key_skipper: DepthSkipFunc, value_skipper: DepthSkipFunc) -> int:
+    if not isinstance(depth, DecodeDepth):
+        raise BencException(BencError.DECODE_LIMIT)
+    with depth:
+        return skip_map(
+            n, b,
+            lambda off, buf: key_skipper(off, buf, depth),
+            lambda off, buf: value_skipper(off, buf, depth),
+        )
+
+
+def unmarshal_map_with_depth(
+    n: int, b: bytes, depth: DecodeDepth,
+    k_unmarshaler: DepthUnmarshalFunc[K], v_unmarshaler: DepthUnmarshalFunc[V],
+) -> Tuple[int, Dict[K, V]]:
+    if not isinstance(depth, DecodeDepth):
+        raise BencException(BencError.DECODE_LIMIT)
+    with depth:
+        return unmarshal_map(
+            n, b,
+            lambda off, buf: k_unmarshaler(off, buf, depth),
+            lambda off, buf: v_unmarshaler(off, buf, depth),
+        )
+
+
+def skip_optional_with_depth(n: int, b: bytes, depth: DecodeDepth, element_skipper: DepthSkipFunc) -> int:
+    if not isinstance(depth, DecodeDepth):
+        raise BencException(BencError.DECODE_LIMIT)
+    with depth:
+        return skip_optional(n, b, lambda off, buf: element_skipper(off, buf, depth))
+
+
+def unmarshal_optional_with_depth(n: int, b: bytes, depth: DecodeDepth, unmarshaler: DepthUnmarshalFunc[T]) -> Tuple[int, Optional[T]]:
+    if not isinstance(depth, DecodeDepth):
+        raise BencException(BencError.DECODE_LIMIT)
+    with depth:
+        return unmarshal_optional(n, b, lambda off, buf: unmarshaler(off, buf, depth))
+
+
+def skip_array_with_depth(n: int, b: bytes, length: int, depth: DecodeDepth, element_skipper: DepthSkipFunc) -> int:
+    if not isinstance(depth, DecodeDepth):
+        raise BencException(BencError.DECODE_LIMIT)
+    with depth:
+        return skip_array(n, b, length, lambda off, buf: element_skipper(off, buf, depth))
+
+
+def unmarshal_array_with_depth(n: int, b: bytes, length: int, depth: DecodeDepth, unmarshaler: DepthUnmarshalFunc[T]) -> Tuple[int, List[T]]:
+    if not isinstance(depth, DecodeDepth):
+        raise BencException(BencError.DECODE_LIMIT)
+    with depth:
+        return unmarshal_array(n, b, length, lambda off, buf: unmarshaler(off, buf, depth))

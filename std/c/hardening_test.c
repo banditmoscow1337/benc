@@ -21,6 +21,13 @@ static void free_pointer_recursive(void *out) {
 static bstd_status read_pointer_recursive(const uint8_t *b, size_t len, size_t *off, void *out) {
     return bstd_unmarshal_pointer_alloc_ex(b, len, off, (void **)out, sizeof(void *), read_pointer_recursive, free_pointer_recursive);
 }
+static bstd_status marshal_byte_cb(uint8_t *b, size_t len, size_t *off, const void *el) {
+    return bstd_marshal_byte(b, len, off, *(const uint8_t *)el);
+}
+static size_t size_byte_cb(const void *el) {
+    (void)el;
+    return bstd_size_byte();
+}
 static bstd_status read_byte(const uint8_t *b, size_t len, size_t *off, void *out) {
     return bstd_unmarshal_byte(b, len, off, (uint8_t *)out);
 }
@@ -134,6 +141,30 @@ int main(void) {
         off = 0;
         if (bstd_unmarshal_slice_alloc(input, sizeof(input), &off, &elements, &count, 1, read_byte) == BSTD_OK) free(elements);
     }
+    // Fixed-size arrays and byte arrays
+    uint8_t arr_buf[8] = {0};
+    off = 0;
+    assert(bstd_size_byte_array(4) == 4);
+    assert(bstd_marshal_byte_array(arr_buf, sizeof(arr_buf), &off, (const uint8_t *)"ABCD", 4) == BSTD_OK && off == 4);
+    uint8_t raw_out[4] = {0};
+    off = 0;
+    assert(bstd_unmarshal_byte_array(arr_buf, 4, &off, raw_out, 4) == BSTD_OK && off == 4 && memcmp(raw_out, "ABCD", 4) == 0);
+    off = 0;
+    assert(bstd_skip_byte_array(arr_buf, 4, &off, 4) == BSTD_OK && off == 4);
+    off = 0;
+    assert(bstd_unmarshal_byte_array(arr_buf, 3, &off, raw_out, 4) == BSTD_ERR_BUF_TOO_SMALL && off == 0);
+    uint8_t barr_in[3] = {10, 20, 30}, barr_wire[3] = {0}, barr_out[3] = {0};
+    assert(bstd_size_array(barr_in, 3, 1, size_byte_cb) == 3);
+    off = 0;
+    assert(bstd_marshal_array(barr_wire, sizeof(barr_wire), &off, barr_in, 3, 1, marshal_byte_cb) == BSTD_OK && off == 3);
+    off = 0;
+    assert(bstd_unmarshal_array(barr_wire, sizeof(barr_wire), &off, barr_out, 3, 1, read_byte) == BSTD_OK && off == 3);
+    assert(memcmp(barr_in, barr_out, 3) == 0);
+    off = 0;
+    assert(bstd_skip_array(barr_wire, sizeof(barr_wire), &off, 3, skip_byte) == BSTD_OK && off == 3);
+    off = 0;
+    assert(bstd_skip_array(barr_wire, 2, &off, 3, skip_byte) == BSTD_ERR_BUF_TOO_SMALL && off == 0);
+
     puts("C hardening regressions passed");
     return 0;
 }
