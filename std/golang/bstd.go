@@ -1540,21 +1540,35 @@ func SizeTime() int {
 	return 8 // int64 for UnixNano
 }
 
+const zeroTimeSentinel int64 = math.MinInt64
+
+var (
+	minUnixNanoTime = time.Unix(0, math.MinInt64+1)
+	maxUnixNanoTime = time.Unix(0, math.MaxInt64)
+)
+
 // MarshalTime encodes t as signed 64-bit little-endian Unix nanoseconds at offset n in b.
-// Panics if t is outside [time.Unix(0, math.MinInt64), time.Unix(0, math.MaxInt64)] or b is too small.
+// Zero time.Time{} is encoded as math.MinInt64.
+// Panics if non-zero t is outside [time.Unix(0, math.MinInt64+1), time.Unix(0, math.MaxInt64)] or b is too small.
 func MarshalTime(n int, b []byte, t time.Time) int {
-	if t.Before(time.Unix(0, math.MinInt64)) || t.After(time.Unix(0, math.MaxInt64)) {
+	if t.IsZero() {
+		return MarshalInt64(n, b, zeroTimeSentinel)
+	}
+	if t.Before(minUnixNanoTime) || t.After(maxUnixNanoTime) {
 		panic("benc: time exceeds signed 64-bit Unix nanoseconds")
 	}
 	return MarshalInt64(n, b, t.UnixNano())
 }
 
 // UnmarshalTime decodes a signed 64-bit Unix-nanosecond timestamp starting at offset n in b,
-// returning time.Unix(0, nano) or 0 and ErrBufTooSmall on error.
+// returning time.Time{} for math.MinInt64, time.Unix(0, nano) otherwise, or 0 and ErrBufTooSmall on error.
 func UnmarshalTime(n int, b []byte) (int, time.Time, error) {
 	n, nano, err := UnmarshalInt64(n, b)
 	if err != nil {
 		return n, time.Time{}, err
+	}
+	if nano == zeroTimeSentinel {
+		return n, time.Time{}, nil
 	}
 	return n, time.Unix(0, nano), nil
 }
